@@ -1,0 +1,31 @@
+# Virtual environments: large and machine-specific, recreated from requirements.txt
+.venv/
+venv/
+env/
+
+# Local environment variables, may contain secrets
+.env
+
+# Bytecode that Python caches, and compiled extension modules
+__pycache__/
+*.py[cod]
+
+# Packaging output (pip, build, PyInstaller)
+build/
+dist/
+*.egg-info/
+
+# Coverage reports
+.coverage
+.coverage.*
+htmlcov/
+
+# Caches of test runners, type checkers and linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Source code of FFmpeg for the portable zip, see FFMPEG in utils/build.py. Download it by hand and save it as
+# ffmpeg/ffmpeg-64c21ea132c48271dd3ce497eeb008187eb7d3f1.tar.gz:
+# https://chromium.googlesource.com/chromium/third_party/ffmpeg/+archive/64c21ea132c48271dd3ce497eeb008187eb7d3f1.tar.gz
+/ffmpeg/

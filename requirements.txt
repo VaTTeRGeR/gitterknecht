@@ -1,0 +1,8 @@
+numpy
+open3d
+PySide6-Essentials
+pyqtgraph
+PyOpenGL
+cbor2
+pyusb
+libusb-package

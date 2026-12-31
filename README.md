@@ -15,7 +15,7 @@ Open-source tool for **efficiently postprocessing point clouds** exported from E
 - **Import** multi-scan projects from your EinScan Rigil or Rigil Lite
 - **Trim** point clouds with rectangle, circle, sphere and area selection
 - **Auto align** scans using reference markers or scan geometry
-- **Manually align** with the hand-align and refine process
+- **Manually align** using the hand-align and refine workflow
 - **Fix marker artifacts** on flat and curved surfaces before meshing
 - **Resample** point clouds for faster meshing and uniform density
 - **Meshing** with separate smoothing and simplification tools

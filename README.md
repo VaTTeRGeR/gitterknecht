@@ -26,8 +26,8 @@ Open-source tool for **efficiently postprocessing point clouds** exported from *
 
 ## Limitations
 
-Gitterknecht processes exported scan data after scanning is finished, it does **not offer**:
-- Manual one-by-one hole filling, working on it
+Gitterknecht processes exported scan data after scanning is finished, it does **not support**:
+- Manual one-by-one hole filling
 - Texture mapping onto the mesh or point cloud
 - File import from the scanner via Wi-Fi hotspot
 - Live scanning / reconstruction via USB or WiFi

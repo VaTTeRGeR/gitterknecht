@@ -4,7 +4,7 @@
 
 **Gitterknecht** */ˈɡɪtɐˌknɛçt/*: German **Gitter** (mesh, lattice, grating) + **Knecht** (servant, minion, helper)
 
-Open-source tool for **efficiently postprocessing point clouds** exported from EinScan Rigil series scanners.
+Open-source tool for **efficiently postprocessing point clouds** exported from **EinScan Rigil** series scanners.
 
 > [!NOTE]
 > Experimental and unofficial. Not affiliated with, endorsed or supported by SHINING 3D.

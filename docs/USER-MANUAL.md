@@ -100,7 +100,7 @@ You are asked before unsaved changes are lost. A project can only be open in one
 
 ![Main window with menus, toolbar, list of raw scans, list of checkpoints, 3D view and status bar](manual-assets/window.webp)
 
-1. **Menus:** all commands with their shortcuts
+1. **Menus:** all commands with their shortcuts, except for **Transform selected** and **Transform scene**, which are only in the toolbar
 2. **[Toolbar](#toolbar):** the tools in the order of the workflow
 3. **Raw scans:** the groups and scans in the `scans` folder of the project, with their size on disk and the total below. Scans added with `Open…` appear after saving. Highlight one or more, with `Ctrl` or `Shift` as in other lists; a group stands for all its scans. Then right-click for:
    - **Import selected…** loads them again as new checkpoints, for example with another [point spacing](#point-spacing). Existing checkpoints stay. New checkpoints are at the original position of their scan, so align them again if needed.
@@ -287,7 +287,7 @@ Creates one surface from all visible clouds.
 |---|---|
 | **Close holes, width in mm** | Closes holes up to this width; 0 leaves them open. The new surface is a guess. A width larger than the part also closes an open bottom. |
 | **Remove loose pieces, area in %** | Removes pieces smaller than this share of the largest one; 0 keeps all. Also removes small parts that are not connected to the rest. |
-| **Repair point cloud artifacts from tracking markers** | Runs [Clean-up Surface under Markers](#clean-up-surface-under-markers) with its suggested values first and keeps the cleaned cloud as a separate checkpoint. On by default if a visible cloud has markers, otherwise not available. |
+| **Repair point cloud artifacts from tracking markers** | Runs [Clean-up Surface under Markers](#clean-up-surface-under-markers) with its suggested values first and keeps the cleaned cloud as a separate checkpoint. On by default if a visible cloud has markers, otherwise not available. Switch it off if you have already cleaned up the cloud: it keeps its markers, so the clean-up would run again. |
 
 #### Smooth Mesh
 
@@ -335,7 +335,7 @@ Moves all clouds and meshes together, also hidden ones, for example to place the
 | `R` | Area select |
 | `Shift` + wheel | Adjust size of circle or sphere |
 | `Del` | Delete selected points or markers |
-| `Shift+Del` | Keep selected points or markers |
+| `Shift+Del` | Keep selected points |
 
 ### View Controls
 
@@ -393,3 +393,4 @@ All coordinates are in **millimeters**. The files do not store the unit, so choo
 | Small bits float around the mesh | Trim them from the cloud, or build the mesh with a larger percentage for loose pieces. |
 | Part of the mesh is missing | Build it again with 0 % for loose pieces. |
 | *… is already open in another window* | Close the project in the other Gitterknecht window. |
+| *… is open on …, or was not closed properly there* | Close the project on the other computer. Only choose **Yes** if it is no longer open there: otherwise whoever saves last overwrites the changes of the other. |

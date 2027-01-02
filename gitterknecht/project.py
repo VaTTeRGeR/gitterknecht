@@ -15,7 +15,8 @@ def find_projects(folder):
     folder = Path(folder)
     if (folder / "scan.proj").exists():
         return [folder]
-    return sorted(p.parent for pattern in ("*/scan.proj", "*/*/scan.proj") for p in folder.glob(pattern))
+    return sorted(p.parent for pattern in ("*/scan.proj", "*/*/scan.proj") for p in folder.glob(pattern)
+                  if p.parent.suffix != ".part")  # incomplete copies, left by a crash
 
 
 def size(project):
@@ -76,7 +77,7 @@ def _world_points(frame_dir, i, counts, voxel):
         raise ValueError(f"{frame_dir}: FrameCloud_{i}.dat does not match LaserInfo.dat")
     pose = read_poses(frame_dir, i)
     frame = np.repeat(np.arange(len(counts)), counts)
-    keep = np.isfinite(pose).all(1)[frame]
+    keep = np.isfinite(pose).all(1)[frame] & np.isfinite(points).all(1)  # one NaN would upset all `voxel_keys`
     weight_file = frame_dir / f"WeightFile_{i}.dat"
     if weight_file.exists():  # 0 marks background and deleted points
         keep &= np.fromfile(weight_file, "u1") > 0
@@ -126,7 +127,8 @@ def read_vendor_cloud(path):
     """cloud.bin: u32 count, u32 has_color, then xyz, normals and (optional) rgb as float32."""
     n = int(np.fromfile(path, "<u4", 1)[0])
     a = np.fromfile(path, "<f4", 6 * n, offset=8).reshape(2, n, 3)
-    return a[0], a[1]
+    keep = np.isfinite(a[0]).all(1)
+    return a[0][keep], a[1][keep]
 
 
 def read_markers(project):
@@ -165,5 +167,5 @@ def load_raw(project, voxel):
             range(n_files)))
     points, normals = (np.concatenate(x) for x in zip(*parts))
     if not len(points):
-        raise ValueError(f"{project}: all points are marked as deleted")
+        raise ValueError(f"{project}: all points are marked as deleted or invalid")
     return voxel_average(points, normals, voxel)

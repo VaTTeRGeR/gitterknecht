@@ -169,6 +169,34 @@ class ProjectTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     project.read_markers(tmp)
 
+    def test_invalid_points(self):
+        """One NaN must not affect the other points."""
+        with tempfile.TemporaryDirectory() as tmp:
+            write_project(Path(tmp), np.random.default_rng(0))
+            file = Path(tmp, "frame0", "FrameCloud_0.dat")
+            points = np.fromfile(file, "<f4")
+            before = len(project.load_raw(tmp, 0.5)[0])
+            points[[0, 30]] = np.nan, np.inf
+            points.tofile(file)
+            after = project.load_raw(tmp, 0.5)[0]
+            self.assertTrue(np.isfinite(after).all())
+            self.assertAlmostEqual(len(after), before, delta=2)
+            self.assertTrue(np.isfinite(estimate.sample(tmp, 10**6).points).all())
+
+            a = np.ones((2, 3, 3), "<f4")
+            a[0, 1, 2] = np.nan
+            Path(tmp, "c").write_bytes(struct.pack("<II", 3, 0) + a.tobytes())
+            points, normals = project.read_vendor_cloud(Path(tmp, "c"))
+            np.testing.assert_array_equal(points, np.ones((2, 3)))
+            self.assertEqual(len(normals), 2)
+
+    def test_incomplete_copies_are_not_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in "Project_1", "Project_2.part", "Project_3.1234abcd.part":
+                Path(tmp, "Group_1", name).mkdir(parents=True)
+                Path(tmp, "Group_1", name, "scan.proj").touch()
+            self.assertEqual(project.find_projects(tmp), [Path(tmp, "Group_1", "Project_1")])
+
     def test_vendor_cloud_with_color(self):
         with tempfile.TemporaryDirectory() as tmp:
             a = np.arange(18, dtype="<f4").reshape(3, 2, 3)
@@ -176,6 +204,14 @@ class ProjectTest(unittest.TestCase):
             points, normals = project.read_vendor_cloud(Path(tmp, "c"))
             np.testing.assert_array_equal(points, a[0])
             np.testing.assert_array_equal(normals, a[1])
+
+
+    def test_cloud_without_points(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "frame0").mkdir()
+            Path(tmp, "frame0", "cloud.bin").write_bytes(struct.pack("<II", 0, 0))
+            with self.assertRaisesRegex(ValueError, "no usable points"):
+                process.load(tmp, 0.5)
 
 
 class EstimateTest(unittest.TestCase):
@@ -1015,6 +1051,63 @@ class CancelTest(unittest.TestCase):
             self.assertTrue(wait(lambda: len(results) == 2 and not window.dialog.isVisible(), 20000))
             self.assertEqual(results, [1, 2])
             warning.assert_not_called()
+
+
+    def test_quit_deletes_incomplete_files(self):
+        window = make_window(self)
+        from gitterknecht import app
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app.QMessageBox, "question", return_value=app.QMessageBox.StandardButton.Yes):
+            partial, done = Path(tmp, "Project_1.part"), mock.Mock()
+            partial.mkdir()
+            window.run("Sleeping…", done, time.sleep, 60, partial=[partial])
+            self.assertTrue(window.close())
+            self.assertFalse(window.busy)
+            self.assertFalse(partial.exists())
+            done.assert_not_called()
+
+    def test_work_after_worker_died(self):
+        window = make_window(self)
+        from PySide6.QtTest import QTest
+        from gitterknecht import app
+        results = []
+
+        def run(*args):
+            window.run("Working…", results.append, *args)
+            end = time.monotonic() + 20
+            while window.busy and time.monotonic() < end:
+                QTest.qWait(10)
+
+        with mock.patch.object(app.QMessageBox, "warning") as warning:
+            run(os._exit, 1)
+            warning.assert_called_once()
+            run(abs, -1)
+            warning.assert_called_once()
+        self.assertEqual(results, [1])
+
+
+class ErrorTest(unittest.TestCase):
+    def test_unexpected_error_is_shown(self):
+        make_window(self)
+        from gitterknecht import app
+        shown = []
+
+        def fail():
+            try:
+                raise PermissionError("no access")
+            except PermissionError:
+                app.show_error(*sys.exc_info())
+
+        def box(message):
+            shown.append((message.text(), message.detailedText()))
+            fail()  # a second error while the message is open
+
+        with mock.patch.object(sys, "__excepthook__") as console, mock.patch.object(app.QMessageBox, "exec", box):
+            for count in 1, 2:  # later errors are shown again
+                fail()
+                self.assertEqual((len(shown), console.call_count), (count, 2 * count))
+        self.assertEqual(shown[0][0], "Unexpected error: no access")
+        self.assertIn("in fail", shown[0][1])
 
 
 class BrushTest(unittest.TestCase):
@@ -1867,6 +1960,25 @@ class CheckpointTest(unittest.TestCase):
             self.window.change(self.window.layers + [hidden])
             self.assertEqual(asked(2), a_stays)
 
+    def test_hide_while_aligning(self):
+        from gitterknecht import app
+        t = np.eye(4)
+        t[:3, 3] = 1, 2, 3
+
+        def align_to(*_):
+            self.window.list.item(1).setCheckState(app.Qt.CheckState.Unchecked)
+            return t, 0.9
+
+        with (mock.patch.object(process, "align_to", align_to),
+              mock.patch.object(app.AlignDialog, "exec", lambda _: 1)):
+            for action, row in (self.window.align, 0), (self.window.refine, 1):
+                self.window.list.item(1).setCheckState(app.Qt.CheckState.Checked)
+                self.window.list.setCurrentRow(row)
+                before = self.window.layers[1].points
+                action()
+                self.assertFalse(self.window.layers[1].visible)
+                np.testing.assert_allclose(self.window.layers[1].points, before + [1, 2, 3], atol=1e-5)
+
     def test_align_by_markers(self):
         from gitterknecht import app
         rng = np.random.default_rng(0)
@@ -2096,6 +2208,39 @@ class SaveTest(unittest.TestCase):
         self.assertEqual(len(self.files()), 2)
         self.assertEqual([len(x.points) for x in self.reopened().layers], [len(x.points) for x in saved.layers])
 
+    def test_save_without_source_folder(self):
+        away = self.scan.rename(self.scan.with_name("away"))
+        self.trim(10)
+        self.window.save()
+        self.warning.assert_called_once()
+        self.assertIn(str(self.scan), self.warning.call_args.args[2])
+        self.assertEqual(self.window.layers, self.window.clean)
+        other = self.reopened()
+        self.assert_same(other)
+        self.assertEqual([x.source for x in other.layers], [None, None])
+
+        away.rename(self.scan)  # e.g. the USB stick is back
+        self.warning.reset_mock()
+        self.window.save()
+        self.warning.assert_not_called()
+        self.assertEqual(self.reopened().layers[0].source, self.folder / "scans" / "Group_1" / "Project_1")
+
+    def test_import_refuses_unsafe_names(self):
+        from gitterknecht import app
+        window = self.window
+        window.folder = self.folder
+        window.run_thread = lambda text, done, function: window._finish(done, function(), None)
+        scanner = self.patch(usb, "Scanner", side_effect=lambda: FakeScanner({}))
+        dialog = self.patch(app, "ImportDialog")
+        for group, name in ("..", "Project_1"), ("Group_1", ".."), ("Group_1", "NUL"), ("", "Project_1"):
+            dialog.return_value.chosen.return_value = [(group, name, DEVICE_DIR)]
+            self.warning.reset_mock()
+            scanner.reset_mock()
+            window.import_scans()
+            self.warning.assert_called_once()
+            scanner.assert_called_once()  # only for the list
+        self.assertFalse((self.folder / "scans").exists())
+
     def test_import(self):
         """Scans from the device go straight into the project, next to one of the same name."""
         from gitterknecht import app
@@ -2116,6 +2261,19 @@ class SaveTest(unittest.TestCase):
         self.warning.assert_not_called()
         self.assertEqual({p.name for p in copies.iterdir()}, {"Project_1", "Project_1 2"})
         self.assert_same(self.reopened())
+
+    def test_import_two_of_the_same_name(self):
+        from gitterknecht import app
+        window = self.window
+        window.folder = self.folder
+        window.run_thread = lambda text, done, function: window._finish(done, function(), None)
+        files = {f"{DEVICE_DIR}/{p.relative_to(self.scan).as_posix()}": p.read_bytes()
+                 for p in self.scan.rglob("*") if p.is_file()}
+        self.patch(usb, "Scanner", side_effect=lambda: FakeScanner(files))
+        self.patch(app, "ImportDialog").return_value.chosen.return_value = [("Group_1", "Project_1", DEVICE_DIR)] * 2
+        window.import_scans()
+        self.warning.assert_not_called()
+        self.assertEqual([x.source.name for x in window.layers[1:]], ["Project_1", "Project_1 2"])
 
     def test_trim_on_import(self):
         from gitterknecht import app

@@ -50,6 +50,7 @@ def sample(path, size):
         if counts[i] and np.isfinite(poses[frame]).all():
             part = slice(ends[frame] - counts[i] + i % thin, ends[frame], thin)
             p = raw[part][weights[part] > 0]
+            p = p[np.isfinite(p).all(1)]
             points.append(p @ poses[frame, :9].reshape(3, 3) + poses[frame, 9:])
             files.append(np.full(len(p), file))
     return Sample(total, np.concatenate(points), np.concatenate(files), frames * thin)

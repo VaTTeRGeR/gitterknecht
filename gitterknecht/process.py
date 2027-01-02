@@ -33,6 +33,8 @@ def load(path, voxel):
     # Existing normals (towards the scanner) decide which way the estimated ones point.
     pc.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(5 * voxel, 30))
     pc, _ = pc.remove_statistical_outlier(20, 2.0)
+    if not len(pc.points):  # e.g. an empty cloud.bin; a layer without points cannot be drawn
+        raise ValueError(f"{path}: contains no usable points")
     return _arrays(pc)
 
 

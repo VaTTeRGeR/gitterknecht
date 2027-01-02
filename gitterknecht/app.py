@@ -9,7 +9,9 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import groupby, product
@@ -20,8 +22,8 @@ import numpy as np
 import pyqtgraph.opengl as gl
 from OpenGL import GL
 from PySide6.QtCore import (
-    QEvent, QItemSelectionModel, QLineF, QLockFile, QPoint, QPointF, QRect, QSettings, QSize, QStandardPaths, QSysInfo, Qt,
-    QTimer, Signal)
+    QEvent, QEventLoop, QItemSelectionModel, QLineF, QLockFile, QPoint, QPointF, QRect, QSettings, QSize, QStandardPaths,
+    QSysInfo, Qt, QTimer, Signal)
 from PySide6.QtGui import (
     QAction, QActionGroup, QColor, QCursor, QIcon, QImage, QKeySequence, QMatrix4x4, QMouseEvent, QPainter, QPainterPath,
     QPen, QRegion, QShortcut, QVector3D)
@@ -177,6 +179,11 @@ def last_dir(key):
 def find_manifest(folder):
     """The file that lists the layers of a saved project, or None."""
     return next((folder / name for name in (MANIFEST, OLD_MANIFEST) if (folder / name).exists()), None)
+
+
+def is_folder_name(name):
+    """Checked as on Windows everywhere, as projects are shared. Copying a scan deletes an old folder "….part"."""
+    return not (name in ("", ".", "..") or re.search(r"[/\\:]|\.part$", name, re.I) or ntpath.isreserved(name))
 
 
 def unique(name, taken):
@@ -1196,10 +1203,11 @@ class MainWindow(QMainWindow):
             self.finished.emit(done, result, error)
 
         try:
-            self.pool.submit(function, *args).add_done_callback(report)
-        except RuntimeError as e:  # the worker died earlier, e.g. out of memory
+            future = self.pool.submit(function, *args)
+        except BrokenProcessPool:  # the worker died earlier, e.g. out of memory
             self.pool = ProcessPoolExecutor(1)
-            self._finish(done, None, e)
+            future = self.pool.submit(function, *args)
+        future.add_done_callback(report)
 
     def run_thread(self, text, done, function):
         """The same for functions that mostly wait for USB. Long ones must stop when `cancelled` is set."""
@@ -1375,8 +1383,7 @@ class MainWindow(QMainWindow):
         name = name.strip()
         if not ok or name == old.name:
             return
-        # Checked as on Windows everywhere, as projects are shared. Copying a scan deletes an old folder "….part".
-        if name in ("", ".", "..") or re.search(r"[/\\:]|\.part$", name, re.I) or ntpath.isreserved(name):
+        if not is_folder_name(name):
             QMessageBox.warning(self, "Gitterknecht", f"“{name}” cannot be used as a folder name.")
             return
         new = old.with_name(name)
@@ -1757,10 +1764,10 @@ class MainWindow(QMainWindow):
                 x.unlock()
         self.lock, self.opening = lock, None
 
-    def _scan_folder(self, group, name):
-        """A new folder in the project for the raw data of a scan."""
+    def _scan_folder(self, group, name, taken=()):
+        """A new folder in the project for the raw data of a scan, and none of those in `taken`."""
         parent = self.folder / "scans" / group
-        return parent / unique(name, lambda n: (parent / n).exists())
+        return parent / unique(name, lambda n: (parent / n).exists() or parent / n in taken)
 
     def _copy_scan(self, source, done, partial=()):
         """Copy a scan folder into the project, then done(copy)."""
@@ -1806,8 +1813,9 @@ class MainWindow(QMainWindow):
                 files[layer.id] = file
             else:
                 writes.append(layer)
+        # Missing folders are skipped, so that the rest can be saved. `_write_manifest` lists them.
         copies = [s for s in dict.fromkeys(x.source for x in layers if x.source)
-                  if s not in self.scans and not s.is_relative_to(self.folder)]
+                  if s not in self.scans and not s.is_relative_to(self.folder) and s.is_dir()]
 
         def next_step():
             if copies:
@@ -1842,11 +1850,14 @@ class MainWindow(QMainWindow):
         next_step()
 
     def _write_manifest(self, layers, files):
+        sources = {x.source: self.scans.get(x.source, x.source) for x in layers if x.source}
+        missing = [s for s, copy in sources.items() if not copy.is_relative_to(self.folder)]
+        sources = {s: copy.relative_to(self.folder).as_posix() for s, copy in sources.items() if s not in missing}
         entries = [{
             "id": x.id, "name": x.name, "file": files[x.id], "mesh": x.is_mesh, "voxel": x.voxel,
             "color": x.color.tolist(), "visible": x.visible, "editable": x.editable, "parents": x.parents,
             "markers": x.markers.tolist(),
-            "source": self.scans.get(x.source, x.source).relative_to(self.folder).as_posix() if x.source else None,
+            "source": sources.get(x.source),
         } for x in layers]
         partial = self.folder / f"{MANIFEST}.part"
         try:
@@ -1865,6 +1876,10 @@ class MainWindow(QMainWindow):
         self._show_scans()
         self.message.setText(f"Saved {self.folder}")
         self._remember(self.folder)
+        if missing:
+            QMessageBox.warning(self, "Gitterknecht", "The project was saved, but without the raw data of these scans, as "
+                                "their folders no longer exist. To include it, bring them back and save again.\n\n"
+                                + "\n".join(map(str, missing)))
 
     def open_project(self, folder):
         if not self._discard():
@@ -2010,9 +2025,17 @@ class MainWindow(QMainWindow):
                 return
             if not self.folder and not self.choose_folder():
                 return
-            # Names come from the device, so use only their last part.
-            jobs = [(path, self._scan_folder(Path(group).name, Path(name).name)) for group, name, path in chosen]
-            paths = [folder for _, folder in jobs]
+            # Names come from the device, so use only their last part, which may still be "..".
+            names = [(Path(group).name, Path(name).name, path) for group, name, path in chosen]
+            for name in (x for group, scan, _ in names for x in (group, scan)):
+                if not is_folder_name(name):
+                    QMessageBox.warning(self, "Gitterknecht", f"“{name}” cannot be used as a folder name. Please rename "
+                                        "it on the scanner.")
+                    return
+            paths = []
+            for group, scan, _ in names:  # two can have the same name, and no folder exists yet
+                paths.append(self._scan_folder(group, scan, paths))
+            jobs = [(path, folder) for (_, _, path), folder in zip(names, paths)]
             trim = self.trim_import.isChecked()
 
             def copy():
@@ -2130,7 +2153,7 @@ class MainWindow(QMainWindow):
         dialog.deleteLater()
         if not ok:
             return
-        results = {}
+        results = {}  # by id, as a click on a checkbox replaces the layer before the dialog blocks the window
 
         def next_cloud():
             layer = moving[0]
@@ -2148,14 +2171,14 @@ class MainWindow(QMainWindow):
             transform, match = result  # the overlap, or how many markers match
             layer = moving.pop(0)
             if match >= (MIN_MARKERS if by_markers else MIN_OVERLAP):
-                results[layer] = transformed(layer, transform)
+                results[layer.id] = transformed(layer, transform)
             else:
                 failed.append(layer.name)
             if moving:
                 next_cloud()
                 return
             if results:
-                self.change([results.get(x, x) for x in self.layers])
+                self.change([replace(results[x.id], visible=x.visible) if x.id in results else x for x in self.layers])
             self.message.setText(f"Aligned {len(results)} cloud(s). "
                                  + (f"Last one: {match} matching markers" if by_markers else f"Last overlap: {match:.0%}"))
             if failed:
@@ -2221,7 +2244,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Gitterknecht", f"{layer.name} does not touch another visible cloud. "
                                     "Place it closer with Transform selected.")
                 return
-            self.change([transformed(x, transform) if x is layer else x for x in self.layers])
+            self.change([transformed(x, transform) if x.id == layer.id else x for x in self.layers])
             self.message.setText(f"Locally aligned {layer.name}. Overlap: {overlap:.0%}")
 
         self.run(f"Locally aligning {layer.name}…", done, process.align_to, (layer.points, layer.normals),
@@ -2414,6 +2437,12 @@ class MainWindow(QMainWindow):
                 != QMessageBox.StandardButton.Yes or not self._discard():
             ev.ignore()
             return
+        if self.busy:
+            self.dialog.reject()
+            end = time.monotonic() + 10  # longer than a USB timeout
+            while self.busy and time.monotonic() < end:  # until `_finish` has deleted incomplete files
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                time.sleep(0.01)
         self.pool.terminate_workers()
         self._keep_lock(None)
         self.dialog_delay.stop()
@@ -2421,11 +2450,29 @@ class MainWindow(QMainWindow):
         ev.accept()
 
 
+def show_error(kind, error, trace):
+    """For `sys.excepthook`, as there is no console under pythonw and in the release."""
+    sys.__excepthook__(kind, error, trace)
+    if show_error.open or not issubclass(kind, Exception):  # drawing the window behind the message may fail again
+        return
+    show_error.open = True
+    box = QMessageBox(QMessageBox.Icon.Critical, "Gitterknecht", f"Unexpected error: {error or kind.__name__}",
+                      parent=QApplication.activeWindow())
+    box.setDetailedText("".join(traceback.format_exception(kind, error, trace)))
+    box.exec()
+    box.deleteLater()
+    show_error.open = False
+
+
+show_error.open = False
+
+
 def main():
     if sys.platform == "win32" and not getattr(sys, "frozen", False):  # else the taskbar shows the icon of python.exe
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Gitterknecht")
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(APP_ICON)))
+    sys.excepthook = show_error
     window = MainWindow()
     window.show()
     if len(sys.argv) > 1:

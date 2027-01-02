@@ -9,6 +9,8 @@ Open-source tool for **efficiently postprocessing point clouds** exported from *
 > [!NOTE]
 > Experimental and unofficial. Not affiliated with, endorsed or supported by SHINING 3D.
 
+![Gitterknecht window with two aligned scans of a toy locomotive, the list of checkpoints and the toolbar.](docs/manual-assets/window-small-example.png)
+
 ## Features
 
 - **Graphical User Interface** with mouse control and keyboard shortcuts

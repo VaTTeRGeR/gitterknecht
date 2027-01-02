@@ -74,6 +74,8 @@ utils\build_dist_zip_portable.bat                         # portable version, in
 | `gitterknecht/project.py` | Reads scan folders |
 | `gitterknecht/estimate.py` | Predicts load time and RAM |
 | `gitterknecht/usb.py` | USB File transfer |
+| `gitterknecht/assets/app-icons/` | Icon of the program; the `png` and `ico` are rendered from the `svg` files (`small`: up to 20 px) |
+| `gitterknecht/assets/tool-icons/` | Icons of the toolbar |
 
 ## License
 

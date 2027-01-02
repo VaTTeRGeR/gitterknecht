@@ -18,6 +18,11 @@ def find_projects(folder):
     return sorted(p.parent for pattern in ("*/scan.proj", "*/*/scan.proj") for p in folder.glob(pattern))
 
 
+def size(project):
+    """Bytes of all files of a scan."""
+    return sum(p.stat().st_size for p in Path(project).rglob("*") if p.is_file())
+
+
 def resolution(project):
     """Scan resolution in mm, as set on the scanner."""
     text = (Path(project) / "scan.proj").read_text(encoding="utf-8", errors="replace")

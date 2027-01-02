@@ -2,6 +2,7 @@
 import os
 import shutil
 import sys
+from contextlib import suppress
 
 import numpy as np
 import open3d as o3d
@@ -632,3 +633,14 @@ def copy_scan(source, target):
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
+
+
+def delete_scans(paths):
+    """Delete scan folders, and the folders of their groups if nothing else is in them."""
+    for path in paths:
+        partial = path.with_name(f"{path.name}.part")
+        shutil.rmtree(partial, ignore_errors=True)
+        path.rename(partial)  # on Windows, this fails before anything is lost if another program uses a file
+        shutil.rmtree(partial)
+        with suppress(OSError):  # not empty
+            path.parent.rmdir()

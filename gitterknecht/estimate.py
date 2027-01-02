@@ -1,9 +1,12 @@
-"""Predicts time and memory needed to load scans.
+"""Predicts time and memory needed to load scans, and measures the memory in use.
 
 The cost depends on the points in the files and on the points that remain after averaging. The latter are
 estimated from a sample. All constants are fitted to 14 loads of 11 scans (up to 133 million points) on a Ryzen 5 3600
 with a SATA SSD. Most predictions were within 25 %.
 """
+import ctypes
+import multiprocessing
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,6 +85,28 @@ def total_cost(samples, voxel):
         peak = max(peak, kept + memory)
         kept += stays
     return seconds, max(peak, kept), kept
+
+
+class _Counters(ctypes.Structure):
+    """PROCESS_MEMORY_COUNTERS_EX2 of Windows."""
+    _fields_ = [("size", ctypes.c_uint32), ("faults", ctypes.c_uint32), ("peak", ctypes.c_size_t),
+                ("working_set", ctypes.c_size_t), ("other", ctypes.c_size_t * 7),
+                ("private_working_set", ctypes.c_size_t), ("shared", ctypes.c_uint64)]
+
+
+def used_ram():
+    """Bytes of RAM that this process and its workers use now, as in the Task Manager."""
+    if sys.platform != "win32":
+        return 0  # shortcut: only Windows, read /proc/<pid>/smaps_rollup once Linux is supported
+    get_info, total = ctypes.windll.kernel32.K32GetProcessMemoryInfo, 0
+    for handle in -1, *(p.sentinel for p in multiprocessing.active_children()):  # -1 is this process
+        # Windows before the end of 2023 only knows the shorter structure, without the private part.
+        for size in ctypes.sizeof(_Counters), _Counters.private_working_set.offset:
+            counters = _Counters(size=size)
+            if get_info(ctypes.c_void_p(handle), ctypes.byref(counters), size):
+                total += counters.private_working_set or counters.working_set
+                break
+    return total
 
 
 def memory(size):

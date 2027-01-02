@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Gitterknecht</title>
+  <g id="mesh">
+    <path fill="#d58e58" d="M132.3 17.9L188.7 17.9L160.5 66.7z"/>
+    <path fill="#de9c56" d="M99.8 69.2L156.2 69.2L128.0 20.4z"/>
+    <path fill="#e8ab53" d="M67.3 17.9L123.7 17.9L95.5 66.7z"/>
+    <path fill="#eab64d" d="M34.8 69.2L91.2 69.2L63.0 20.4z"/>
+    <path fill="#e0bd4a" d="M34.8 74.2L91.2 74.2L63.0 123.0z"/>
+    <path fill="#d6c64a" d="M2.3 125.5L58.7 125.5L30.5 76.7z"/>
+    <path fill="#cfd34b" d="M2.3 130.5L58.7 130.5L30.5 179.3z"/>
+    <path fill="#c1d548" d="M34.8 181.8L91.2 181.8L63.0 133.0z"/>
+    <path fill="#8dca51" d="M34.8 186.8L91.2 186.8L63.0 235.6z"/>
+    <path fill="#61ce62" d="M67.3 238.1L123.7 238.1L95.5 189.3z"/>
+    <path fill="#3cd370" d="M99.8 186.8L156.2 186.8L128.0 235.6z"/>
+    <path fill="#1ac276" d="M132.3 238.1L188.7 238.1L160.5 189.3z"/>
+    <path fill="#17b18e" d="M164.8 186.8L221.2 186.8L193.0 235.6z"/>
+    <path fill="#16aeae" d="M164.8 181.8L221.2 181.8L193.0 133.0z"/>
+    <path fill="#129bc0" d="M197.3 130.5L253.7 130.5L225.5 179.3z"/>
+    <path fill="#13a4e5" d="M132.3 130.5L188.7 130.5L160.5 179.3z"/>
+  </g>
+  <g id="scan-points" fill="#e19161">
+    <circle cx="225.5" cy="63.0" r="19"/>
+    <circle cx="193.0" cy="87.7" r="14"/>
+    <circle cx="241.1" cy="100.7" r="14"/>
+  </g>
+</svg>

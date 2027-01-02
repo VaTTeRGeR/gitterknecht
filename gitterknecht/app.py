@@ -1,16 +1,18 @@
 """The main window."""
+import ctypes
+import html
 import json
 import math
+import ntpath
 import re
 import shutil
 import sys
 import threading
 import time
-from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from itertools import product
+from itertools import groupby, product
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,12 +23,13 @@ from PySide6.QtCore import (
     QEvent, QItemSelectionModel, QLineF, QLockFile, QPoint, QPointF, QRect, QSettings, QSize, QStandardPaths, QSysInfo, Qt,
     QTimer, Signal)
 from PySide6.QtGui import (
-    QAction, QActionGroup, QColor, QCursor, QImage, QKeySequence, QMatrix4x4, QMouseEvent, QPainter, QPainterPath, QPen,
-    QShortcut, QVector3D)
+    QAction, QActionGroup, QColor, QCursor, QIcon, QImage, QKeySequence, QMatrix4x4, QMouseEvent, QPainter, QPainterPath,
+    QPen, QRegion, QShortcut, QVector3D)
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QRubberBand, QStyledItemDelegate, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QWidgetAction)
+    QFrame, QGridLayout, QHeaderView, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QRubberBand, QStyledItemDelegate, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget)
 from pyqtgraph.opengl.items import GLScatterPlotItem as scatter
 
 from . import __version__, estimate, process, project
@@ -42,6 +45,9 @@ LOCK = "gitterknecht_prj.lock"  # exists while the project is open
 # The only file written outside of project folders; on Windows in %LOCALAPPDATA%
 LAST_PROJECTS = Path(QStandardPaths.writableLocation(
     QStandardPaths.StandardLocation.GenericConfigLocation)) / "gitterknecht.ini"
+APP_ICON = Path(__file__).with_name("assets") / "app-icons/gitterknecht.ico"  # rendered from the svg files next to it
+TOOL_ICONS = Path(__file__).with_name("assets") / "tool-icons"
+ISLAND_GAP = 6  # pixels between the parts of the toolbar
 GUTTER = 36  # pixels left of the layer list for the arrows
 SNAP = 20  # pixels from the mouse to a point that the sphere select snaps to, or whose layer a click highlights
 SELECTED = 1.0, 0.15, 0.1  # red
@@ -90,6 +96,10 @@ class Layer:
     @property
     def is_mesh(self):
         return self.triangles is not None
+
+    @property
+    def nbytes(self):
+        return sum(x.nbytes for x in (self.points, self.normals, self.triangles, self.markers) if x is not None)
 
 
 def sample_scans(paths):
@@ -196,16 +206,8 @@ class LayerDelegate(QStyledItemDelegate):
         return handled
 
 
-class LayerList(QListWidget):
-    """The layers, with arrows from each one to those made from it."""
-    delete_pressed = Signal()
-
-    def __init__(self):
-        super().__init__()
-        self.links = []  # row of the parent, row of the child, color
-        self.setItemDelegate(LayerDelegate(self))
-        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+class DeleteKey:
+    """For lists with a signal `delete_pressed`."""
 
     def event(self, ev):
         # While the list has the focus, Del belongs to it instead of the window's shortcut for deleting points.
@@ -219,6 +221,22 @@ class LayerList(QListWidget):
             self.delete_pressed.emit()
         else:
             super().keyPressEvent(ev)
+
+
+class ScanTree(DeleteKey, QTreeWidget):
+    delete_pressed = Signal()
+
+
+class LayerList(DeleteKey, QListWidget):
+    """The layers, with arrows from each one to those made from it."""
+    delete_pressed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.links = []  # row of the parent, row of the child, color
+        self.setItemDelegate(LayerDelegate(self))
+        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
     def paintEvent(self, ev):
         super().paintEvent(ev)
@@ -266,7 +284,8 @@ class Brush(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self.stroke:
             self._draw_stroke(painter, QColor(255, 40, 25, 90))
-        center = self._center(self.mapFromGlobal(QCursor.pos()).toPointF())
+        mouse = self.mapFromGlobal(QCursor.pos())
+        center = None if self.parent().childAt(mouse) else self._center(mouse.toPointF())  # not over the toolbar
         if center is not None:
             painter.setPen(QColor("white"))
             painter.drawEllipse(center, self.radius, self.radius)
@@ -387,9 +406,10 @@ class View(gl.GLViewWidget):
         self.markers = []  # positions of the shown markers, one array per layer
         self.outline = Outline(self)
         ends = np.zeros((12, 3), np.float32)
-        # from the origin towards +X, +Y, +Z, -X, -Y, -Z; 100 m look endless and are still exact in float32
-        ends[1::2] = 1e5 * np.concatenate([np.eye(3), -np.eye(3)])
+        # from the origin towards +X, -Y (the front), +Z, then the opposite directions; 100 m look endless and are still exact in float32
+        ends[1::2] = 1e5 * np.concatenate([np.diag([1, -1, 1]), np.diag([-1, 1, -1])])
         colors = np.float32([[1, 0.2, 0.2, 1], [0.3, 0.9, 0.3, 1], [0.3, 0.5, 1, 1]] + 3 * [[0.5, 0.5, 0.5, 1]])
+        self.setCameraPosition(azimuth=-45)  # the colored axes point towards the viewer
         self.axes = gl.GLLinePlotItem(pos=ends, color=colors.repeat(2, 0), mode="lines", glOptions="opaque")
         self.addItem(self.axes)
 
@@ -729,7 +749,7 @@ class MeshDialog(QDialog):
         self.pieces = QDoubleSpinBox(decimals=2, maximum=100, singleStep=0.5, value=1)
         self.repair = QCheckBox("Repair point cloud artifacts from tracking markers")
         self.repair.setToolTip("Runs Clean-up Surface under Markers with its suggested values first.\n"
-                               "The cleaned cloud is kept as a separate layer. Needs visible clouds with markers.")
+                               "The cleaned cloud is kept as a separate checkpoint. Needs visible clouds with markers.")
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -786,46 +806,83 @@ class ProgressDialog(QDialog):
         self.cancelled.emit()
 
 
-class WrappingToolBar(QWidget):
-    """A toolbar that continues in a second row, where QToolBar would hide the rest behind a dropdown button."""
+class ToolBar(QWidget):
+    """Islands of icon buttons that float at the left edge of the 3D view, in more columns if it is too low for one."""
 
-    def __init__(self):
-        super().__init__()
-        self.rows = QToolBar(), QToolBar()
-        self.widths = []  # of a single row that ends with this action
-        self.fitting = 0  # number of actions in the first row
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        for row in self.rows:
-            layout.addWidget(row)
-        self.rows[1].hide()
+    def __init__(self, view):
+        super().__init__(view)
+        self.buttons = {}  # action -> its button
+        self.islands = []  # (frame, its buttons and the lines between their groups, in order)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)  # clicks next to the buttons must not select points
+        self.setCursor(Qt.CursorShape.ArrowCursor)  # not the cross of the selection tools
+        self.setStyleSheet("""
+            #island { background: #f0f0f0; border: 1px solid #c4c8ce; border-radius: 10px; }
+            QToolButton { border: 1px solid transparent; border-radius: 6px; }
+            QToolButton:hover:enabled { background: #dde3ea; border-color: #c4c8ce; }
+            QToolButton:pressed, QToolButton:checked { background: #cfe3fb; border-color: #1f7ae0; }
+            #line { background: #c4c8ce; margin: 3px 0; }""")
+        self.addIsland()
+        view.installEventFilter(self)
+
+    def addIsland(self):
+        """The following buttons go into a new island."""
+        island = QFrame(self, objectName="island")
+        layout = QGridLayout(island)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(2)
+        self.islands.append((island, []))
 
     def addAction(self, action):
         super().addAction(action)
-        self.rows[0].addAction(action)
-        self.widths.append(self.rows[0].sizeHint().width())
-        self.fitting += 1
+        button = self.buttons[action] = QToolButton()
+        button.setDefaultAction(action)
+        button.setIconSize(QSize(28, 28))
+        button.setFixedSize(40, 40)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # else the keys would go to the button
+        self.islands[-1][1].append(button)
 
     def addSeparator(self):
-        separator = QAction(self)
-        separator.setSeparator(True)
-        self.addAction(separator)
+        line = QFrame(objectName="line")
+        line.setFixedHeight(7)  # with its margin
+        self.islands[-1][1].append(line)
 
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        fitting = bisect_right(self.widths, self.width())
-        if fitting == self.fitting:
-            return
-        self.fitting = fitting
-        first, second = self.actions()[:fitting], self.actions()[fitting:]
-        if second and second[0].isSeparator():
-            del second[0]
-        for row, actions in zip(self.rows, (first, second)):
-            for action in row.actions():  # not clear(), with which PySide deletes the actions
-                row.removeAction(action)
-            row.addActions(actions)
-        self.rows[1].setVisible(bool(second))
+    def arrange(self):
+        height = self.parent().height()
+        for columns in range(1, 5):
+            for island, widgets in self.islands:
+                row = column = 0
+                for widget in widgets:
+                    if widget.objectName() == "line":
+                        row += column > 0
+                        island.layout().addWidget(widget, row, 0, 1, columns)
+                        row, column = row + 1, 0
+                    else:
+                        island.layout().addWidget(widget, row, column)
+                        row, column = (row, column + 1) if column + 1 < columns else (row + 1, 0)
+            sizes = [island.sizeHint() for island, _ in self.islands]
+            width = max(size.width() for size in sizes)
+            area = QRegion()
+            x = y = 0
+            for (island, _), size in zip(self.islands, sizes):
+                if x + size.width() > width:  # else it fits next to the previous island
+                    x, y = 0, area.boundingRect().height() + ISLAND_GAP
+                island.setGeometry(QRect(QPoint(x, y), size))
+                area = area.united(island.geometry())
+                x += size.width() + ISLAND_GAP
+            if area.boundingRect().height() <= height - 12:
+                break
+        self.resize(area.boundingRect().size())
+        self.setMask(area)  # the mouse reaches the view between the islands
+        self.move(12, max((height - self.height()) // 2, 0))
+
+    def eventFilter(self, view, ev):
+        if ev.type() == QEvent.Type.Resize:
+            self.arrange()
+        return False
+
+    def enterEvent(self, ev):
+        self.parent().brush.update()  # hides the circle
+        super().enterEvent(ev)
 
 
 class MainWindow(QMainWindow):
@@ -846,7 +903,10 @@ class MainWindow(QMainWindow):
         self.clean = []  # the layers as last saved or loaded
         self.saved = {}  # layer id -> its points and file name in the last save
         self.scans = {}  # scan folder -> its copy in the project
+        self.scan_sizes = {}  # scan folder in the project -> bytes, as listed
+        self.checkpoint_size = 0  # bytes of the saved layers
         self.items = {}  # visible layer -> its item in the view
+        self.drawn = {}  # visible layer -> bytes its item needs in addition to the layer
         self.marker_items = {}  # visible layer with markers -> the item for these
         self.boxes = {}  # highlighted visible layer -> the box around it
         self.selection = {}  # layer -> mask of its points
@@ -874,58 +934,87 @@ class MainWindow(QMainWindow):
         self.view.dragged.connect(self.drag_layers)
         self.view.dropped.connect(self.drop_layers)
         self.view.clicked.connect(self.pick_layer)
-        self.bar = WrappingToolBar()
-        center = QWidget()  # holds the toolbar too, as the window's own toolbar area would be above the layer list
-        layout = QVBoxLayout(center)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.bar)
-        layout.addWidget(self.view, 1)
-        self.setCentralWidget(center)
+        self.bar = ToolBar(self.view)
+        self.setCentralWidget(self.view)
         self.list = LayerList()
         self.list.itemChanged.connect(self._toggled)
         self.list.itemSelectionChanged.connect(self.draw_boxes)
+        self.list.itemSelectionChanged.connect(self._lock_tools)
         self.list.delete_pressed.connect(self.remove)
         self.list.itemDelegate().double_clicked.connect(self._show_checkpoint)
         self.list.customContextMenuRequested.connect(self._layer_menu)
-        dock = QDockWidget("Layers")
-        dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
-        dock.setWidget(self.list)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+        self.scan_tree = ScanTree()
+        self.scan_tree.setHeaderLabels(["Scan", "Size"])
+        self.scan_tree.header().setStretchLastSection(False)
+        self.scan_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.scan_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.scan_tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
+        self.scan_tree.delete_pressed.connect(self._delete_scans)
+        self.scan_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.scan_tree.customContextMenuRequested.connect(self._scan_menu)
+        self.scan_total, self.layer_total = QLabel(), QLabel()
+        self.layer_total.setWordWrap(True)  # else the text limits how narrow the lists can be
+        self._show_scans()
+        ram_timer = QTimer(self)
+        ram_timer.timeout.connect(self._show_total)  # also changes while drawing and in the worker process
+        ram_timer.start(1000)
+        docks = []
+        for title, content, total in (("Raw scans", self.scan_tree, self.scan_total),
+                                      ("Checkpoints", self.list, self.layer_total)):
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+            layout.addWidget(content)
+            total.setContentsMargins(4, 2, 4, 2)
+            layout.addWidget(total)
+            dock = QDockWidget(title)
+            dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+            dock.setWidget(widget)
+            self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+            docks.append(dock)
+        self.resizeDocks(docks, [150, 600], Qt.Orientation.Vertical)
+        self.resizeDocks(docks, [300, 300], Qt.Orientation.Horizontal)  # the line above alone makes them tiny
 
         file, device, trimming, alignment, meshing, view, about = (self.menuBar().addMenu(x) for x in (
             "&File", "&Device", "&Trimming", "&Alignment", "&Meshing", "&View", "A&bout"))
         about.addAction("About Gitterknecht", lambda: self.about())
         about.addAction("Licenses", lambda: LicenseDialog(self).exec())
 
-        modes = QMenu(self)  # the dropdown of the toolbar's selection button
+        def add_tool(a, icon, name, tip, key=None):
+            a.setIcon(QIcon(str(TOOL_ICONS / f"{icon}.svg")))
+            a.setIconVisibleInMenu(False)
+            tip = html.escape(tip).replace("\n", "<br>")
+            a.setToolTip(f"<b>{name}</b>{f' ({QKeySequence(key).toString()})' if key else ''}<br>{tip}")
+            self.bar.addAction(a)
 
-        def action(menu, text, slot, tip, key=None, checkable=False):
+        def action(menu, text, slot, tip, key=None, checkable=False, icon=None):
             a = QAction(text, self, checkable=checkable)
             a.setToolTip(tip)
             if key:
                 a.setShortcut(QKeySequence(key))
                 a.setToolTip(f"{tip} ({QKeySequence(key).toString()})")
-                a.setIconText(a.iconText())  # keeps the toolbar's text without the shortcut
+                a.setIconText(a.iconText())  # the name without the shortcut
                 a.setText(f"{text} ({QKeySequence(key).toString()})\t")  # the tab hides Qt's own shortcut column
             (a.toggled if checkable else a.triggered).connect(slot if checkable else lambda: slot())
-            if menu not in (file, device, view, modes) and text != "Undo":
-                self.bar.addAction(a)
+            if icon:
+                add_tool(a, icon, text, tip, key)
             menu.addAction(a)
             return a
 
         action(file, "New Project", self.new_project, "Close this project and choose a folder for a new one", "Ctrl+N")
         action(file, "Import Project…", self.import_project,
-               "Copy the layers and scans of a saved project, or scans of EXScan, into this project", "Ctrl+I")
+               "Copy the checkpoints and scans of a saved project, or scans of EXScan, into this project", "Ctrl+I")
         file.addSeparator()
         action(file, "Open…", self.open, "Open a saved project, or add a scan or a group of scans from disk", "Ctrl+O")
         self.last_menu = file.addMenu("Last Projects")
         file.aboutToShow.connect(self._fill_last_menu)
         file.addSeparator()
-        action(file, "Save", self.save, "Save all layers and the raw scans in the project folder", "Ctrl+S")
-        action(file, "Export…", self.export, "Save the highlighted layers as files for other programs", "Ctrl+E")
+        action(file, "Save", self.save, "Save all checkpoints and the raw scans in the project folder", "Ctrl+S")
+        self.export_action = action(
+            file, "Export…", self.export, "Save the highlighted checkpoints as files for other programs", "Ctrl+E")
         file.addSeparator()
-        action(file, "Close Project", self.close_project, "Remove all layers from the window; saved files stay")
+        action(file, "Close Project", self.close_project, "Remove all checkpoints from the window; saved files stay")
         action(file, "Exit", self.close, "Quit the program")
         self.scanner_lines = [device.addAction(text) for text in ("Disconnected", "Battery", "Storage")]
         for line in self.scanner_lines:
@@ -941,50 +1030,47 @@ class MainWindow(QMainWindow):
         self.trim_import.setToolTip("Leave out texture photos and points marked as background or deleted.\n"
                                     "This makes the copy much smaller; the files on the scanner stay as they are.")
         device.setToolTipsVisible(True)
-        self.move_box = QComboBox()  # what the right mouse button moves
-        self.move_box.addItems(["Transform selected", "Transform scene"])
-        self.move_box.setToolTip(
-            "What the right mouse button moves while no selection tool is on (M switches).\n"
-            "Drag to move parallel to the screen, with Shift to turn like a picture on the screen.\n"
-            "Rotate the view with the left button, then move and turn from other sides.\n\n"
-            "Transform selected: the highlighted visible layer, e.g. if Align visible to selected fails.\n"
-            "Fit a cloud exactly with Locally Align selected afterwards.\n"
-            "Transform scene: all clouds and meshes together, also the hidden ones.")
-        self.move_box.currentIndexChanged.connect(self._show_move_hint)
-        move_action = QWidgetAction(self)
-        move_action.setDefaultWidget(self.move_box)
-        self.bar.addAction(move_action)
+        self.moves_scene = False  # what the right mouse button moves while no selection tool is on
+        drag_tip = ("Drag with the right mouse button to move parallel to the screen, with Shift to turn like a picture on the screen.\n"
+                    "Rotate the view with the left button, then move and turn from other sides.")
+        self.move_actions = []
+        for scene, icon, name, tip in (
+                (False, "transform-selected", "Transform selected",
+                 "Move the highlighted visible cloud or mesh, e.g. if Align visible to selected fails.\n"
+                 f"{drag_tip}\nFit a cloud exactly with Locally Align selected afterwards."),
+                (True, "transform-scene", "Transform scene",
+                 f"Move all clouds and meshes together, also the hidden ones.\n{drag_tip}")):
+            a = QAction(name, self, checkable=True)
+            a.triggered.connect(lambda _, scene=scene: self._use_move(scene))
+            add_tool(a, icon, name, f"{tip}\nM switches between Transform selected and Transform scene.")
+            self.move_actions.append(a)
+        self.move_actions[0].setChecked(True)
 
         def switch_move():
-            if not self.busy:
-                self.move_box.setCurrentIndex(1 - self.move_box.currentIndex())
+            if not self.busy and self.move_actions[0].isEnabled():
+                self._set_move(not self.moves_scene)
 
         QShortcut("M", self, switch_move).setAutoRepeat(False)
-        self.bar.addSeparator()
-        self.select_action = action(modes, "Rectangle select", self._set_tool,
+        self.bar.addIsland()
+        self.select_action = action(trimming, "Rectangle select", self._set_tool,
                                     "Drag a rectangle to select points and markers in all visible clouds; "
-                                    "Shift adds, Ctrl subtracts", "S", True)
-        self.brush_action = action(modes, "Circle select", self._set_tool,
+                                    "Shift adds, Ctrl subtracts", "S", True, icon="select-rectangle")
+        self.brush_action = action(trimming, "Circle select", self._set_tool,
                                    "Paint over points and markers in all visible clouds to select them; "
-                                   "Shift adds, Ctrl subtracts, Shift+wheel changes the size", "C", True)
-        self.sphere_action = action(modes, "Sphere select", self._set_tool,
+                                   "Shift adds, Ctrl subtracts, Shift+wheel changes the size", "C", True, icon="select-circle")
+        self.sphere_action = action(trimming, "Sphere select", self._set_tool,
                                     "Paint over points and markers in all visible clouds to select them, but not what is behind them.\n"
                                     "The sphere snaps to the frontmost point near the mouse.\n"
-                                    "Shift adds, Ctrl subtracts, Shift+wheel changes the size", "B", True)
-        self.outline_action = action(modes, "Area select", self._set_tool,
+                                    "Shift adds, Ctrl subtracts, Shift+wheel changes the size", "B", True, icon="select-sphere")
+        self.outline_action = action(trimming, "Area select", self._set_tool,
                                      "Hold Shift and click the corners of an area; "
                                      "releasing Shift selects its points and markers in all visible clouds; "
-                                     "Ctrl instead of Shift subtracts them", "R", True)
+                                     "Ctrl instead of Shift subtracts them", "R", True, icon="select-area")
         tools = self.tools = QActionGroup(self)
         tools.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
-        for tool in modes.actions():
+        for tool in self.select_action, self.brush_action, self.sphere_action, self.outline_action:
             tools.addAction(tool)
-        trimming.addActions(modes.actions())
-        self.mode_action = modes.menuAction()  # its toolbar button has an arrow that opens the menu
-        self.mode_action.setCheckable(True)
-        self.mode_action.triggered.connect(lambda: self.mode.trigger())
-        self._set_mode(self.select_action)  # the longest name, as the toolbar measures its buttons only once
-        self.bar.addAction(self.mode_action)
+        self.mode = self.brush_action  # the last selection tool, for Space
 
         def exit_tool():
             if tools.checkedAction():
@@ -994,45 +1080,57 @@ class MainWindow(QMainWindow):
         QShortcut("Shift+Esc", self, exit_tool)  # while placing the corners of an area
 
         def toggle_tool():
-            if not self.busy:
+            if not self.busy and (self.mode.isEnabled() or self.mode.isChecked()):  # a locked tool can still be left
                 self.mode.toggle()
 
         QShortcut("Space", self, toggle_tool).setAutoRepeat(False)
-        action(trimming, "Delete selected", lambda: self.trim(False),
-               "Remove the selected points, and the selected markers from all layers", "Del")
-        action(trimming, "Keep selected", lambda: self.trim(True), "Remove all points that are not selected; markers stay",
-               "Shift+Del")
+        self.bar.addSeparator()
+        self.delete_action = action(
+            trimming, "Delete selected", lambda: self.trim(False),
+            "Remove the selected points, and the selected markers from all checkpoints", "Del", icon="delete-selected")
+        self.keep_action = action(
+            trimming, "Keep selected", lambda: self.trim(True), "Remove all points that are not selected; markers stay",
+            "Shift+Del", icon="keep-selected")
         action(trimming, "Undo", self.undo, "Undo the last change", "Ctrl+Z")
         self.bar.addSeparator()
-        action(alignment, "Align visible to selected", self.align,
-               "Find the position of all visible clouds automatically.\n"
-               "The highlighted cloud stays in place, or the first visible one if the highlighted layer is hidden or a mesh.\n"
-               "The others are moved onto it one after the other. You are asked before they are moved,\n"
-               "and can choose to align by the reference markers instead of the shape.\n"
-               "Clouds with too little overlap or too few matching markers are not moved.")
-        action(alignment, "Locally Align selected", self.refine,
-               "Fit the highlighted cloud exactly, after placing it roughly with Transform selected.\n"
-               "Only this cloud is moved, onto the visible cloud it overlaps most.\n"
-               "Hide the other clouds to choose the target yourself.")
-        action(alignment, "Merge visible", self.merge,
-               "Combine the visible clouds into one new cloud and hide the originals.\n"
-               "This does not move them, so align them first.")
+        self.align_action = action(
+            alignment, "Align visible to selected", self.align,
+            "Find the position of all visible clouds automatically.\n"
+            "The highlighted cloud stays in place, or the first visible one if the highlighted checkpoint is hidden or a mesh.\n"
+            "The others are moved onto it one after the other. You are asked before they are moved,\n"
+            "and can choose to align by the reference markers instead of the shape.\n"
+            "Clouds with too little overlap or too few matching markers are not moved.", icon="align-visible")
+        self.refine_action = action(
+            alignment, "Locally Align selected", self.refine,
+            "Fit the highlighted cloud exactly, after placing it roughly with Transform selected.\n"
+            "Only this cloud is moved, onto the visible cloud it overlaps most.\n"
+            "Hide the other clouds to choose the target yourself.", icon="align-local")
+        self.merge_action = action(
+            alignment, "Merge visible", self.merge,
+            "Combine the visible clouds into one new cloud and hide the originals.\n"
+            "This does not move them, so align them first.", icon="merge-visible")
         self.bar.addSeparator()
-        action(meshing, "Clean-up Surface under Markers", self.remove_markers,
-               "Combine the visible clouds into one new cloud without the points on and under the reference markers.\n"
-               "A smooth surface fitted to the points around each marker takes their place.\n"
-               "This also switches off View > Markers, to show the result.\n"
-               "The originals are hidden, not changed; double click a layer to compare.")
-        action(meshing, "Resample visible", self.resample,
-               "Combine the visible clouds into one new cloud with fewer points and less noise, to build a mesh faster.\n"
-               "The originals are hidden, not changed; double click a layer to compare.")
-        self.bar.addSeparator()
-        action(meshing, "Build Mesh", self.mesh, "Create a surface from the visible clouds")
-        action(meshing, "Smooth Mesh", self.smooth, "Remove scanner noise from the highlighted mesh, but keep its edges; "
-               "repeat for more")
-        action(meshing, "Simplify Mesh", self.simplify, "Halve the number of triangles of the highlighted mesh, "
-               "mostly in flat areas; repeat for more.\nUse Smooth Mesh first, as noise makes flat areas look detailed.")
-        self._set_mode(self.brush_action)  # the default, set after the toolbar has measured its buttons
+        self.clean_action = action(
+            meshing, "Clean-up Surface under Markers", self.remove_markers,
+            "Combine the visible clouds into one new cloud without the points on and under the reference markers.\n"
+            "A smooth surface fitted to the points around each marker takes their place.\n"
+            "This also switches off View > Markers, to show the result.\n"
+            "The originals are hidden, not changed; double click a checkpoint to compare.", icon="clean-markers")
+        self.resample_action = action(
+            meshing, "Resample visible", self.resample,
+            "Combine the visible clouds into one new cloud with fewer points and less noise, to build a mesh faster.\n"
+            "The originals are hidden, not changed; double click a checkpoint to compare.", icon="resample-visible")
+        self.bar.addIsland()
+        self.build_action = action(
+            meshing, "Build Mesh", self.mesh, "Create a surface from the visible clouds", icon="build-mesh")
+        self.bar.addIsland()
+        self.smooth_action = action(
+            meshing, "Smooth Mesh", self.smooth, "Remove scanner noise from the highlighted visible mesh, but keep its edges; "
+            "repeat for more", icon="smooth-mesh")
+        self.simplify_action = action(
+            meshing, "Simplify Mesh", self.simplify, "Halve the number of triangles of the highlighted visible mesh, "
+            "mostly in flat areas; repeat for more.\nUse Smooth Mesh first, as noise makes flat areas look detailed.", icon="simplify-mesh")
+        self.bar.arrange()
 
         # Num+5 switches between the two, so it cannot be the shortcut of either
         orthographic = action(view, "Orthographic (Num+5)", self.view.set_orthographic,
@@ -1053,7 +1151,7 @@ class MainWindow(QMainWindow):
                    f"Look at the {name.lower()} side", key)
         view.addSeparator()
         action(view, "Axis cross", self.view.axes.setVisible,
-               "Show the origin and the X (red), Y (green) and Z (blue) axes, gray in the negative direction",
+               "Show the origin and the axes: +X (red), -Y (green, towards the front) and +Z (blue), gray in the opposite direction",
                checkable=True).setChecked(True)
         action(view, "Depth colors", self.view.set_depth_colors,
                "Color points by their distance from the viewer, to find points that float above a surface.\n"
@@ -1061,7 +1159,7 @@ class MainWindow(QMainWindow):
                "The colors repeat, more often when zoomed in. Zoom a little to find points that match by chance.",
                "D", True)
         self.point_action, self.mesh_action, self.marker_action = shown = [
-            action(view, name, self._show_kinds, f"Show the {what} of the visible layers", checkable=True)
+            action(view, name, self._show_kinds, f"Show the {what} of the visible checkpoints", checkable=True)
             for name, what in (("Points", "point clouds"), ("Meshes", "meshes"), ("Markers", "reference markers"))]
         for a in shown:
             a.setChecked(True)
@@ -1148,6 +1246,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Gitterknecht", str(error) or type(error).__name__)
         else:
             done(result)
+        if not self.busy:  # else `done` has started the next step
+            self._show_scans()
 
     def _progress(self, percent, text):
         self.dialog.bar.setRange(0, 100)
@@ -1178,8 +1278,7 @@ class MainWindow(QMainWindow):
         self.list.blockSignals(True)
         self.list.clear()
         for layer in layers:
-            count = f"{len(layer.triangles):,} triangles" if layer.is_mesh else f"{len(layer.points):,} points"
-            item = QListWidgetItem(f"{layer.name}\n{count}")
+            item = QListWidgetItem()  # `_show_usage` sets the text
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked)
             self.list.addItem(item)
@@ -1188,6 +1287,130 @@ class MainWindow(QMainWindow):
         self.list.setCurrentRow(row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
         self.list.blockSignals(False)
         self.draw()
+
+    def _show_usage(self):
+        """Show the RAM of each layer."""
+        self.list.blockSignals(True)
+        for i, layer in enumerate(self.layers):
+            count = f"{len(layer.triangles):,} triangles" if layer.is_mesh else f"{len(layer.points):,} points"
+            used = layer.nbytes + self.drawn.get(layer, 0)
+            self.list.item(i).setText(f"{layer.name}\n{count}, {estimate.memory(used)}")
+        self.list.blockSignals(False)
+
+    def _show_total(self):
+        self.layer_total.setText(f"Total RAM used: {estimate.memory(estimate.used_ram())} / "
+                                 f"Size on disk: {estimate.memory(self.checkpoint_size)}")
+
+    def _show_scans(self):
+        """List the raw scans in the project folder, and update the total of the layers."""
+        self.checkpoint_size = project.size(self.folder / "checkpoints") if self.folder else 0
+        self._show_total()
+        paths = project.find_projects(self.folder / "scans") if self.folder else []
+        sizes = {p: self.scan_sizes.get(p) or project.size(p) for p in paths}  # the copies never change
+        self.scan_total.setText(f"Size on disk: {estimate.memory(sum(sizes.values()))}")
+        if sizes == self.scan_sizes:
+            return  # keeps collapsed groups, the selection and the scroll position
+        self.scan_sizes = sizes
+        self.scan_tree.clear()
+        for group, scans in groupby(paths, lambda p: p.parent):
+            scans = list(scans)
+            top = QTreeWidgetItem(self.scan_tree, [group.name, estimate.memory(sum(sizes[p] for p in scans))])
+            top.setData(0, Qt.ItemDataRole.UserRole, group)
+            if group == self.folder / "scans":  # lists the scans without a group, and is none itself
+                top.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            for p in scans:
+                item = QTreeWidgetItem(top, [p.name, estimate.memory(sizes[p])])
+                item.setData(0, Qt.ItemDataRole.UserRole, p)
+        self.scan_tree.expandAll()
+
+    def highlighted_scans(self):
+        """The folders of the scans selected in the tree, including all scans of selected groups."""
+        items = self.scan_tree.selectedItems()
+        items += [item.child(i) for item in items for i in range(item.childCount())]
+        return sorted({item.data(0, Qt.ItemDataRole.UserRole) for item in items if not item.childCount()})
+
+    def _scan_menu(self, pos):
+        if self.busy:
+            return
+        self._show_scans()  # folders may have been deleted in another program; this also clears the selection then
+        paths, items = self.highlighted_scans(), self.scan_tree.selectedItems()
+        if not paths or not self.scan_tree.itemAt(pos):
+            return
+        menu = QMenu(self)
+        menu.addAction("Import selected…", lambda: self._open_scans(paths))  # again, with another point spacing
+        if len(items) == 1:
+            path = items[0].data(0, Qt.ItemDataRole.UserRole)
+            menu.addAction("Rename…", lambda: self._rename_scan(path))
+        menu.addAction("Delete selected (Del)", self._delete_scans)
+        menu.exec(self.scan_tree.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _all_layers(self):
+        """Those of the undo history and the last save, too."""
+        return {*self.layers, *self.clean, *(x for layers in self.history for x in layers)}
+
+    def _delete_scans(self):
+        """Delete the highlighted raw scans from the disk, after asking. Not undoable; layers made from them stay."""
+        paths = self.highlighted_scans()
+        if self.busy or not paths:
+            return
+        names = [f"{p.parent.name} / {p.name}" for p in paths]
+        if len(names) > 15:  # else the buttons may be below the screen
+            names[14:] = [f"… and {len(names) - 14} more"]
+        size = estimate.memory(sum(self.scan_sizes[p] for p in paths))
+        if QMessageBox.question(
+                self, "Gitterknecht", f"Delete {len(paths)} raw scan(s) ({size}) from the project folder for good? This "
+                "cannot be undone. Checkpoints stay.\n\n" + "\n".join(names)) != QMessageBox.StandardButton.Yes:
+            return
+        for layer in self._all_layers():
+            if (copy := self.scans.get(layer.source)) in paths:  # else `save` would copy the original again
+                object.__setattr__(layer, "source", copy)
+        self.scans = {source: copy for source, copy in self.scans.items() if copy not in paths}
+        self.run("Deleting raw scans…", lambda _: self.message.setText(f"Deleted {len(paths)} raw scan(s)."),
+                 process.delete_scans, paths, partial=[p.with_name(f"{p.name}.part") for p in paths])
+
+    def _rename_scan(self, old):
+        """Ask for a new name for the folder of a raw scan or group. Not undoable, and saved at once."""
+        name, ok = QInputDialog.getText(self, "Rename", f"New name for {old.name}:", text=old.name)
+        name = name.strip()
+        if not ok or name == old.name:
+            return
+        # Checked as on Windows everywhere, as projects are shared. Copying a scan deletes an old folder "….part".
+        if name in ("", ".", "..") or re.search(r"[/\\:]|\.part$", name, re.I) or ntpath.isreserved(name):
+            QMessageBox.warning(self, "Gitterknecht", f"“{name}” cannot be used as a folder name.")
+            return
+        new = old.with_name(name)
+
+        def moved(path):
+            return new / path.relative_to(old) if path and path.is_relative_to(old) else path
+
+        manifest = find_manifest(self.folder)  # None if not saved yet
+        partial = self.folder / f"{MANIFEST}.part"
+        try:
+            if new.exists() and not new.samefile(old):  # the same if only the case differs
+                raise FileExistsError(f"{new} already exists")
+            if manifest:  # as last saved, except for the new name
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                for x in data["layers"]:
+                    if x["source"]:
+                        x["source"] = moved(self.folder / x["source"]).relative_to(self.folder).as_posix()
+                partial.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            old.rename(new)
+            if manifest:
+                try:
+                    partial.replace(manifest)
+                except OSError:
+                    new.rename(old)
+                    raise
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Gitterknecht", f"Could not rename {old.name}: {e}")
+            return
+        for layer in self._all_layers():
+            # In place, as the folder has moved for the undo history too, and layers are compared by identity.
+            object.__setattr__(layer, "source", moved(layer.source))
+        self.scans = {source: moved(copy) for source, copy in self.scans.items()}
+        self.scan_sizes = {}  # lists them again, even if only the case differs
+        self._show_scans()
 
     def _name(self, name):
         return unique(name, {x.name for x in self.layers}.__contains__)
@@ -1278,7 +1501,7 @@ class MainWindow(QMainWindow):
     def draw(self):
         for item in *self.items.values(), *self.marker_items.values():
             self.view.removeItem(item)
-        self.items, self.marker_items = {}, {}
+        self.items, self.marker_items, self.drawn = {}, {}, {}
         self.view.front = None
         light = np.array([0.3, -0.5, 0.81], np.float32)
         for layer in self.layers:
@@ -1293,8 +1516,10 @@ class MainWindow(QMainWindow):
             if layer.is_mesh:
                 item = gl.GLMeshItem(vertexes=layer.points, faces=layer.triangles, vertexColors=color,
                                      computeNormals=False, glOptions="opaque")
+                self.drawn[layer] = color.nbytes + 2 * layer.triangles.nbytes  # pyqtgraph converts them to unsigned, twice
             else:
                 points = layer.points[::step]
+                self.drawn[layer] = color.nbytes + (points.nbytes if step > 1 else 0)  # thinned out points are a copy
                 item = Cloud(DOT * process.point_spacing(points), pos=points, color=color, size=2, glOptions="opaque")
             item.setVisible((self.mesh_action if layer.is_mesh else self.point_action).isChecked())
             self.view.addItem(item)
@@ -1310,6 +1535,8 @@ class MainWindow(QMainWindow):
                 self.marker_items[layer] = item
         self.view.markers = [x.markers[:, :3].astype(np.float32) for x, item in self.marker_items.items() if item.visible()]
         self.draw_boxes()
+        self._lock_tools()
+        self._show_usage()
 
     def draw_boxes(self):
         for item in self.boxes.values():
@@ -1320,6 +1547,28 @@ class MainWindow(QMainWindow):
                 self.boxes[layer] = gl.GLLinePlotItem(pos=box_lines(layer.points), color=(*SELECTED, 1), mode="lines",
                                                       glOptions="opaque")
                 self.view.addItem(self.boxes[layer])
+
+    def _lock_tools(self):
+        """Gray out the tools that can do nothing with the visible and highlighted layers.
+
+        A selection tool that is on stays on, so that it can be used again after changing what is visible.
+        """
+        shown = [x for x in self.layers if x.visible]
+        clouds = [x for x in shown if not x.is_mesh]
+        highlighted = self.highlighted()
+        single = highlighted[0] if len(highlighted) == 1 else None
+        mesh = single is not None and single.visible and single.is_mesh
+        points, markers = (any(m.any() for m in x.values()) for x in (self.selection, self.marker_selection))
+        self.tools.setEnabled(any(item.visible() for x, item in self.items.items() if not x.is_mesh)
+                              or any(item.visible() for item in self.marker_items.values()))
+        for a, usable in (
+                *((a, shown) for a in self.move_actions),  # without a highlighted layer, too, as a click highlights one
+                (self.delete_action, points or markers), (self.keep_action, points),
+                (self.align_action, len(clouds) > 1), (self.refine_action, len(clouds) > 1 and single in clouds),
+                (self.merge_action, len(clouds) > 1), (self.clean_action, any(len(x.markers) for x in clouds)),
+                (self.resample_action, clouds), (self.build_action, clouds),
+                (self.smooth_action, mesh), (self.simplify_action, mesh), (self.export_action, highlighted)):
+            a.setEnabled(bool(usable))
 
     def clouds(self, needed=1):
         clouds = [x for x in self.layers if x.visible and not x.is_mesh]
@@ -1352,7 +1601,10 @@ class MainWindow(QMainWindow):
         if not paths:
             QMessageBox.warning(self, "Gitterknecht", f"No scans found in {folder}")
             return
-        self.run_thread("Estimating time and memory…", lambda samples: self.ask_spacing(paths, samples, folder if copy else None),
+        self._open_scans(paths, folder if copy else None)
+
+    def _open_scans(self, paths, copy_from=None):
+        self.run_thread("Estimating time and memory…", lambda samples: self.ask_spacing(paths, samples, copy_from),
                         lambda: sample_scans(paths))
 
     def _fill_last_menu(self):
@@ -1610,6 +1862,7 @@ class MainWindow(QMainWindow):
                 (self.folder / "checkpoints" / unused).unlink()
         self.saved = {x.id: (x.points, files[x.id]) for x in layers}
         self.clean = layers
+        self._show_scans()
         self.message.setText(f"Saved {self.folder}")
         self._remember(self.folder)
 
@@ -1678,7 +1931,7 @@ class MainWindow(QMainWindow):
             sources = [values["source"] for _, _, values in entries if values["source"]]
             if (not entries or not all(re.fullmatch(r"[^/\\:]+\.ply", file) for file, _, _ in entries)
                     or not all(s.is_relative_to(folder) and ".." not in s.relative_to(folder).parts for s in sources)):
-                raise ValueError("it lists no layers, or files outside of the project")
+                raise ValueError("it lists no checkpoints, or files outside of the project")
         except (OSError, ValueError, KeyError, TypeError) as e:
             self._keep_lock(self.lock)
             QMessageBox.warning(self, "Gitterknecht", f"Could not open {folder}: {e}")
@@ -1710,6 +1963,7 @@ class MainWindow(QMainWindow):
         self._keep_lock(None)
         self.folder, self.saved, self.scans, self.history, self.dropped, self.clean = None, {}, {}, [], [], []
         self._show_layers([])
+        self._show_scans()
         self.message.clear()
         return True
 
@@ -1783,24 +2037,28 @@ class MainWindow(QMainWindow):
 
         self.run_thread("Reading the scanner's list…", choose, list_projects)
 
-    def _set_mode(self, tool):
-        """Show a selection tool on the toolbar's button, which switches it on and off."""
-        self.mode = tool
-        self.mode_action.setText(tool.iconText())
-        self.mode_action.setToolTip(tool.toolTip())
+    def _use_move(self, scene):
+        if self.tools.checkedAction():
+            self.tools.checkedAction().setChecked(False)
+        self._set_move(scene)
 
-    def _show_move_hint(self, scene):
+    def _set_move(self, scene):
+        self.moves_scene = scene
+        self._show_move()
         if scene:
-            self.message.setText("Right button moves all layers, also hidden ones, Shift + right button turns them on the screen.")
+            self.message.setText("Right button moves all clouds and meshes, also hidden ones, Shift + right button turns them on the screen.")
         else:
-            self.message.setText("Left click highlights a layer, right button moves it, Shift + right button turns it on the screen. "
+            self.message.setText("Left click highlights a cloud or mesh, right button moves it, Shift + right button turns it on the screen. "
                                  "Then Locally Align selected.")
 
+    def _show_move(self):
+        """Check the button of what the right mouse button moves, or none while a selection tool is on."""
+        for scene, a in enumerate(self.move_actions):
+            a.setChecked(scene == self.moves_scene and not self.tools.checkedAction())
+
     def _set_tool(self, _):
-        for tool in self.select_action, self.brush_action, self.sphere_action, self.outline_action:
-            if tool.isChecked():
-                self._set_mode(tool)
-        self.mode_action.setChecked(self.mode.isChecked())
+        self.mode = self.tools.checkedAction() or self.mode
+        self._show_move()
         self.view.selecting = self.select_action.isChecked()
         self.view.brushing = self.brush_action.isChecked() or self.sphere_action.isChecked()
         self.view.outlining = self.outline_action.isChecked()
@@ -1855,7 +2113,7 @@ class MainWindow(QMainWindow):
                 rest = ~(x.markers[:, None, 7:] == gone).all(2).any(1)
                 layers.append(x if rest.all() else replace(x, markers=x.markers[rest]))
             (self._show_layers if edits else self.change)(layers)  # one undo step together with the points
-            self.message.setText("Deleted the selected markers from all layers.")
+            self.message.setText("Deleted the selected markers from all checkpoints.")
 
     def align(self):
         clouds = self.clouds(2)
@@ -1910,16 +2168,16 @@ class MainWindow(QMainWindow):
         if self.drag is None:
             if self.busy:
                 return
-            if self.move_box.currentIndex():  # the whole scene
+            if self.moves_scene:
                 layers = self.layers
                 shown = [x for x in layers if x.visible]
                 if not shown:
-                    self.message.setText("Show at least one layer to see where they are moved.")
+                    self.message.setText("Show at least one cloud or mesh to see where they are moved.")
                     return
             else:
                 layers = shown = self.highlighted()
                 if len(layers) != 1 or not layers[0].visible:
-                    self.message.setText("Highlight one visible layer to move it.")
+                    self.message.setText("Highlight one visible cloud or mesh to move it.")
                     return
             low = np.min([x.points.min(0) for x in shown], 0)
             high = np.max([x.points.max(0) for x in shown], 0)
@@ -2061,8 +2319,8 @@ class MainWindow(QMainWindow):
 
     def smooth(self):
         layers = self.highlighted()
-        if len(layers) != 1 or not layers[0].is_mesh:
-            self.message.setText("Highlight the mesh that should be smoothed.")
+        if len(layers) != 1 or not layers[0].is_mesh or not layers[0].visible:
+            self.message.setText("Highlight the visible mesh that should be smoothed.")
             return
         layer = layers[0]
 
@@ -2075,8 +2333,8 @@ class MainWindow(QMainWindow):
 
     def simplify(self):
         layers = self.highlighted()
-        if len(layers) != 1 or not layers[0].is_mesh:
-            self.message.setText("Highlight the mesh that should be simplified.")
+        if len(layers) != 1 or not layers[0].is_mesh or not layers[0].visible:
+            self.message.setText("Highlight the visible mesh that should be simplified.")
             return
         layer = layers[0]
 
@@ -2164,7 +2422,10 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    if sys.platform == "win32" and not getattr(sys, "frozen", False):  # else the taskbar shows the icon of python.exe
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Gitterknecht")
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(APP_ICON)))
     window = MainWindow()
     window.show()
     if len(sys.argv) > 1:

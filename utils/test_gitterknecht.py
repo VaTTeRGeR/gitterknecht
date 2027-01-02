@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -77,6 +78,13 @@ def make_window(test):
 
     test.addCleanup(close)
     return window
+
+
+def show_cloud(window):
+    """Without a visible cloud, most tools are locked."""
+    from gitterknecht import app
+    points = np.float32([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+    window.change([app.Layer("a", points, points, 0.1, app.COLORS[0])])
 
 
 def run_here(window):
@@ -203,6 +211,18 @@ class EstimateTest(unittest.TestCase):
         window.loading = "Loading…", app.time.monotonic() - 5, 0
         window._show_time_left()
         self.assertEqual(window.dialog.label.text(), "Loading… about 1 s left, slower than expected")
+
+
+    @unittest.skipUnless(sys.platform == "win32", "only measured on Windows")
+    def test_used_ram(self):
+        before = estimate.used_ram()
+        self.assertGreater(before, 20e6)
+        data = np.ones(25_000_000)
+        self.assertAlmostEqual(estimate.used_ram() - before, data.nbytes, delta=20e6)
+        with ProcessPoolExecutor(1) as pool:
+            before = estimate.used_ram()
+            pool.submit(int).result()
+            self.assertGreater(estimate.used_ram() - before, 3e6)  # the worker
 
 
 class ProcessTest(unittest.TestCase):
@@ -548,7 +568,7 @@ class MoveTest(unittest.TestCase):
         window.undo()  # both drags at once
         self.assertIs(window.layers[1].points, points)
 
-        window.move_box.setCurrentIndex(1)
+        window.move_actions[1].trigger()
         far = points + np.float32([100, 0, 0])
         mesh = app.Layer("mesh", far, normals, 0.1, app.COLORS[0], np.int32([[0, 1, 2]]), visible=False)
         window.change([*window.layers, mesh])
@@ -692,14 +712,11 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(menus["Alignment"], ["Align visible to selected", "Locally Align selected", "Merge visible"])
         self.assertEqual(menus["Meshing"], ["Clean-up Surface under Markers", "Resample visible", "Build Mesh",
                                             "Smooth Mesh", "Simplify Mesh"])
-        move_action, separator, mode_action = window.bar.actions()[:3]
-        self.assertIs(move_action.defaultWidget(), window.move_box)
-        self.assertTrue(separator.isSeparator())
-        self.assertEqual(mode_action.iconText(), "Circle select")
         in_menus = {a for m in window.menuBar().actions() for a in m.menu().actions()}
-        self.assertLessEqual({a for a in window.bar.actions() if not a.isSeparator()},
-                             in_menus | {mode_action, move_action})
+        self.assertEqual(window.bar.actions()[:2], window.move_actions)
+        self.assertLessEqual(set(window.bar.actions()[2:]), in_menus)
 
+        show_cloud(window)
         window.show()
         window.activateWindow()
         self.assertTrue(QTest.qWaitForWindowActive(window))
@@ -719,13 +736,13 @@ class MenuTest(unittest.TestCase):
         self.assertEqual((view.selecting, view.brushing, view.outlining), (False,) * 3)
         QTest.keyClick(window, Qt.Key.Key_Escape)  # without a tool
 
-        for text in "Transform scene", "Transform selected":
+        for scene in True, False:
             QTest.keyClick(window, Qt.Key.Key_M)
-            self.assertEqual(window.move_box.currentText(), text)
+            self.assertEqual([a.isChecked() for a in window.move_actions], [not scene, scene])
         window._start("Working…")
         QTest.keyClick(window, Qt.Key.Key_M)
         window._finish(lambda _: None, None, None)
-        self.assertEqual(window.move_box.currentText(), "Transform selected")
+        self.assertFalse(window.moves_scene)
 
     def test_space_toggles_last_tool(self):
         window = make_window(self)
@@ -743,7 +760,7 @@ class MenuTest(unittest.TestCase):
         for focus in window.view, window.list:  # in the list, Space would hide the layer
             focus.setFocus()
             self.assertIs(window.focusWidget(), focus)
-            window._set_mode(window.brush_action)  # as after the start
+            window.mode = window.brush_action  # as after the start
             for tool in (window.brush_action, window.select_action, window.sphere_action, window.outline_action):
                 if tool is not window.brush_action:
                     tool.setChecked(True)
@@ -762,49 +779,184 @@ class MenuTest(unittest.TestCase):
         window._finish(lambda _: None, None, None)
         self.assertIsNone(window.tools.checkedAction())
 
-    def test_selection_button(self):
+    def test_app_icon(self):
+        from gitterknecht import app
+
+        make_window(self)
+        self.assertEqual({x.width() for x in app.QIcon(str(app.APP_ICON)).availableSizes()}, {16, 20, 24, 32, 40, 48, 64, 128, 256})
+
+    def test_toolbar_buttons(self):
         window = make_window(self)
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
-        from PySide6.QtWidgets import QToolButton
 
         window.show()
         window.activateWindow()
         self.assertTrue(QTest.qWaitForWindowActive(window))
-        button = window.bar.rows[0].widgetForAction(window.mode_action)
-        self.assertEqual(button.popupMode(), QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.assertEqual([a.iconText() for a in window.mode_action.menu().actions()],
-                         ["Rectangle select", "Circle select", "Sphere select", "Area select"])
+        show_cloud(window)
+        bar, (selected, scene) = window.bar, window.move_actions
+        self.assertEqual(len(bar.buttons), 16)
+        for action, button in bar.buttons.items():
+            self.assertFalse(button.icon().pixmap(28, 28).toImage().allGray(), action.iconText())  # colored, so it was found
+            self.assertIn(f"<b>{action.iconText()}</b>", button.toolTip())
 
-        def click():
-            QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=QPoint(8, button.height() // 2))
+        def check(action):
+            """Exactly one button shows what the mouse does."""
+            self.assertEqual([a for a, b in bar.buttons.items() if b.isChecked()], [action])
 
-        self.assertEqual((button.text(), button.isChecked()), ("Circle select", False))
-        click()
-        self.assertTrue(window.view.brushing and button.isChecked())
-        click()
-        self.assertFalse(window.view.brushing or button.isChecked())
-        for key, text in (Qt.Key.Key_C, "Circle select"), (Qt.Key.Key_S, "Rectangle select"), \
-                (Qt.Key.Key_B, "Sphere select"), (Qt.Key.Key_R, "Area select"):
-            QTest.keyClick(window, key)
-            self.assertEqual((button.text(), button.isChecked()), (text, True))
+        def click(action):
+            QTest.mouseClick(bar.buttons[action], Qt.MouseButton.LeftButton)
+
+        check(selected)
+        for tool in window.tools.actions():
+            click(tool)
+            check(tool)
+        self.assertTrue(window.view.outlining)
+        click(window.outline_action)  # again: off
+        check(selected)
+        click(scene)
+        check(scene)
+        click(scene)
+        check(scene)
+        self.assertTrue(window.moves_scene)
+        QTest.keyClick(window, Qt.Key.Key_S)
+        check(window.select_action)
         QTest.keyClick(window, Qt.Key.Key_M)  # changes only what is moved without a selection tool
-        self.assertEqual((button.text(), button.isChecked()), ("Area select", True))
-        window.mode_action.menu().actions()[1].trigger()
-        self.assertEqual((button.text(), window.view.outlining, window.view.brushing), ("Circle select", False, True))
+        check(window.select_action)
+        QTest.keyClick(window, Qt.Key.Key_Escape)
+        check(selected)
+        click(window.brush_action)
+        click(scene)
+        self.assertFalse(window.view.brushing)
+        check(scene)
 
-    def test_toolbar_wraps(self):
+        click(window.brush_action)
+        island = bar.islands[1][0]
+        QTest.mousePress(island, Qt.MouseButton.LeftButton, pos=QPoint(1, island.height() // 2))  # next to the buttons
+        self.assertEqual(window.view.brush.stroke, [])
+        QTest.mouseRelease(island, Qt.MouseButton.LeftButton, pos=QPoint(1, island.height() // 2))
+        gap = bar.mapToParent(island.geometry().topLeft() + QPoint(20, -3))
+        self.assertIsNone(window.view.childAt(gap))  # the mouse reaches the view between the islands
+        window._start("Working…")
+        click(scene)
+        window._finish(lambda _: None, None, None)
+        check(window.brush_action)
+
+    def test_locked_tools(self):
+        window = make_window(self)
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        from gitterknecht import app
+
+        window.show()
+        window.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(window))
+        points = np.float32([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+        markers = app.with_origin(np.float64([[0, 0, 0, 0, 0, 1, 3]]))
+
+        def layer(name, **values):
+            return app.Layer(name, points, points, 0.1, app.COLORS[0], **values)
+
+        def check(*usable):
+            for action, button in window.bar.buttons.items():
+                self.assertEqual((action.isEnabled(), button.isEnabled()), (action.iconText() in usable,) * 2,
+                                 action.iconText())
+
+        move = "Transform selected", "Transform scene"
+        select = "Rectangle select", "Circle select", "Sphere select", "Area select"
+        one = *move, *select, "Resample visible", "Build Mesh"
+        two = *one, "Align visible to selected", "Merge visible"
+        meshes = "Smooth Mesh", "Simplify Mesh"
+        check()
+        self.assertFalse(window.export_action.isEnabled())
+        for key in Qt.Key.Key_C, Qt.Key.Key_Space, Qt.Key.Key_M:
+            QTest.keyClick(window.view, key)
+        self.assertEqual((window.tools.checkedAction(), window.moves_scene), (None, False))
+
+        a, b = layer("a"), layer("b", markers=markers)
+        mesh = layer("mesh", triangles=np.int32([[0, 1, 2]]), markers=markers)
+        window.change([a, b, mesh])  # the last one is highlighted
+        check(*two, "Clean-up Surface under Markers", *meshes)
+        self.assertTrue(window.export_action.isEnabled())
+        window.list.setCurrentRow(0)
+        check(*two, "Clean-up Surface under Markers", "Locally Align selected")
+        window.list.selectAll()
+        check(*two, "Clean-up Surface under Markers")
+        window.list.clearSelection()
+        check(*two, "Clean-up Surface under Markers")
+        self.assertFalse(window.export_action.isEnabled())
+
+        window.list.setCurrentRow(0)
+        window.list.item(1).setCheckState(Qt.CheckState.Unchecked)  # b
+        check(*one)
+        window.selection = {window.layers[0]: np.array([True, False, False])}
+        window.draw()
+        check(*one, "Delete selected", "Keep selected")
+        window.selection, window.marker_selection = {}, {window.layers[2]: np.array([True])}
+        window.draw()
+        check(*one, "Delete selected")
+        window.brush_action.setChecked(True)
+        window.list.item(0).setCheckState(Qt.CheckState.Unchecked)  # only the mesh is left, its marker stays selected
+        check(*move, *select, "Delete selected")
+        window.marker_action.setChecked(False)
+        check(*move)
+
+        self.assertTrue(window.brush_action.isChecked())  # so it goes on with the next cloud
+        window.list.item(0).setCheckState(Qt.CheckState.Checked)
+        check(*one)
+        window.point_action.setChecked(False)
+        check(*move, "Resample visible", "Build Mesh")
+        QTest.keyClick(window.view, Qt.Key.Key_Space)  # leaves the locked tool, but does not return to it
+        self.assertIsNone(window.tools.checkedAction())
+        QTest.keyClick(window.view, Qt.Key.Key_Space)
+        self.assertIsNone(window.tools.checkedAction())
+        window.point_action.setChecked(True)
+
+        window._start("Working…")
+        window.list.setCurrentRow(2)  # the list can be used meanwhile
+        self.assertFalse(any(button.isEnabled() for button in window.bar.buttons.values()))
+        window._finish(lambda _: None, None, None)
+        check(*one, *meshes)
+        for row in 0, 2:
+            window.list.item(row).setCheckState(Qt.CheckState.Unchecked)
+        check()  # the highlighted mesh is hidden
+        layers = window.layers
+        with mock.patch.object(window, "run") as run:
+            window.smooth()
+            window.simplify()
+        run.assert_not_called()
+        self.assertIs(window.layers, layers)
+        window.undo()
+        check()
+
+    def test_toolbar_fits_the_view(self):
         window = make_window(self)
         bar = window.bar
-        buttons = [a for a in bar.actions() if not a.isSeparator()]
         window.show()
-        for width, two_rows in (bar.widths[-1], False), (bar.widths[-1] - 1, True), (bar.widths[-1], False):
-            window.resize(window.width() + width - bar.width(), window.height())
+        self.assertEqual([[w.defaultAction().iconText() for w in widgets if w in bar.buttons.values()]
+                          for _, widgets in bar.islands],
+                         [["Transform selected", "Transform scene"],
+                          ["Rectangle select", "Circle select", "Sphere select", "Area select", "Delete selected",
+                           "Keep selected", "Align visible to selected", "Locally Align selected", "Merge visible",
+                           "Clean-up Surface under Markers", "Resample visible"],
+                          ["Build Mesh"], ["Smooth Mesh", "Simplify Mesh"]])
+        widths = []
+        for height in 800, 600, 400, 800:
+            window.resize(1280, height)
             self.qt.processEvents()
-            self.assertEqual(bar.width(), width)
-            self.assertEqual(bar.rows[1].isVisible(), two_rows)
-            self.assertEqual([a for row in bar.rows for a in row.actions() if not a.isSeparator()], buttons)
-            self.assertLessEqual(bar.rows[0].sizeHint().width(), width)
+            self.assertTrue(window.view.rect().contains(bar.geometry()))
+            islands = [island for island, _ in bar.islands]
+            buttons = list(bar.buttons.values())
+            for widgets, inside in (islands, bar.rect()), (buttons, None):
+                for i, widget in enumerate(widgets):
+                    self.assertTrue((inside or widget.parent().rect()).contains(widget.geometry()))
+                    self.assertFalse(any(widget.geometry().intersects(w.geometry()) for w in widgets[:i]
+                                         if w.parent() is widget.parent()))
+            widths.append(bar.width())
+        self.assertEqual(widths[0], widths[3])
+        self.assertLess(widths[0], widths[1])
+        self.assertLess(widths[1], widths[2])
 
 
 class LicenseTest(unittest.TestCase):
@@ -1189,6 +1341,10 @@ class OrthographicTest(unittest.TestCase):
         toggle = next(a for a in window.findChildren(QAction) if a.text() == "Axis cross")
         self.assertTrue(toggle.isChecked() and window.view.axes.visible())
         self.assertNotIn(toggle, window.bar.actions())
+        x, green, z = window.view.axes.pos[1:6:2]
+        camera = window.view.cameraPosition()  # the default one
+        self.assertTrue(x[0] * camera.x() > 0 and green[1] * camera.y() > 0 and z[2] * camera.z() > 0)
+        self.assertTrue(green[1] < 0 and not green[[0, 2]].any())  # towards the camera of the front view
         window.draw()  # replaces the layers' items only
         self.assertIn(window.view.axes, window.view.items)
         toggle.trigger()
@@ -1553,6 +1709,27 @@ class CheckpointTest(unittest.TestCase):
                 window.undo()
                 self.assertEqual(self.names(visible=True), ["Merged"])
 
+    def test_ram(self):
+        from gitterknecht import app
+
+        window = self.window
+        points = np.zeros((1_000_000, 3), np.float32)
+        cloud = app.Layer("cloud", points, points.copy(), 1, app.COLORS[0], markers=np.ones((1, 10)))
+        mesh = app.Layer("mesh", points.copy(), points.copy(), 1, app.COLORS[0], np.zeros((2_000_000, 3), np.int32))
+        smooth = app.Layer("smooth", points.copy(), points.copy(), 1, app.COLORS[0], mesh.triangles, visible=False)
+        window.change([cloud, mesh, smooth])
+
+        def shown():
+            return [window.list.item(i).text().split("\n")[1] for i in range(window.list.count())]
+
+        # The visible ones need more for drawing.
+        self.assertEqual(shown(), ["1,000,000 points, 40 MB", "2,000,000 triangles, 112 MB", "2,000,000 triangles, 48 MB"])
+        window.list.item(1).setCheckState(app.Qt.CheckState.Unchecked)
+        self.assertEqual(shown(), ["1,000,000 points, 40 MB", "2,000,000 triangles, 48 MB", "2,000,000 triangles, 48 MB"])
+        with mock.patch.object(app.estimate, "MAX_DRAWN", 500_000):
+            window.draw()
+        self.assertEqual(shown()[0], "1,000,000 points, 38 MB")  # a copy of half of the points, and their colors
+
     def test_double_click_shows_checkpoint(self):
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
@@ -1598,6 +1775,10 @@ class CheckpointTest(unittest.TestCase):
         with mock.patch.object(app.QMessageBox, "question", return_value=yes) as question, \
                 mock.patch.object(window, "trim") as trim:
             window.view.setFocus()
+            QTest.keyClick(window.view, Qt.Key.Key_Delete)  # locked, as nothing is selected
+            self.assertEqual((trim.call_count, question.call_count), (0, 0))
+            window.selection = {window.layers[0]: np.arange(3000) < 10}
+            window.draw()
             QTest.keyClick(window.view, Qt.Key.Key_Delete)
             self.assertEqual((trim.call_count, question.call_count), (1, 0))
             window.list.setFocus()
@@ -1990,6 +2171,243 @@ class SaveTest(unittest.TestCase):
                          [(x.name, x.id, x.parents, x.source) for x in window.layers])
         window.undo()
         self.assertEqual(window.layers, [raw, edited])
+
+    def test_scan_list(self):
+        from gitterknecht import app
+        window = self.window
+
+        def listed():
+            tops = [window.scan_tree.topLevelItem(i) for i in range(window.scan_tree.topLevelItemCount())]
+            return [(top.text(0), top.text(1), [(top.child(i).text(0), top.child(i).text(1))
+                                                for i in range(top.childCount())]) for top in tops]
+
+        (self.scan / "frame0" / "TexFile_0.dat").write_bytes(bytes(3_000_000))
+        self.assertEqual(listed(), [])  # loaded from elsewhere, not in the project yet
+        window.save()
+        one = ("Group_1", "3 MB", [("Project_1", "3 MB")])
+        self.assertEqual(listed(), [one])
+
+        write_project(self.scan.with_name("Project_2"), np.random.default_rng(1))
+        (self.scan.with_name("Project_2") / "photo").write_bytes(bytes(5_000_000))
+        other = self.scan.parent.with_name("Group_2") / "Project_1"
+        write_project(other, np.random.default_rng(2))
+        window.load([self.scan.with_name("Project_2"), other], 1, [])
+        window.scan_tree.topLevelItem(0).setExpanded(False)
+        self.assertEqual(listed(), [one])
+        self.assertFalse(window.scan_tree.topLevelItem(0).isExpanded())  # nothing new, so it stays as it was
+        window.save()
+        both = [("Group_1", "8 MB", [("Project_1", "3 MB"), ("Project_2", "5 MB")]),
+                ("Group_2", "0 MB", [("Project_1", "0 MB")])]
+        self.assertEqual(listed(), both)
+
+        self.question.return_value = app.QMessageBox.StandardButton.Yes
+        window.close_project()
+        self.assertEqual(listed(), [])
+        window.open_folder(self.folder)
+        self.assertEqual(listed(), both)
+        self.warning.assert_not_called()
+
+    def test_layer_size_on_disk(self):
+        from gitterknecht import app
+
+        def size():
+            return self.window.layer_total.text().split(" / ")[1]
+
+        self.window.save()
+        self.assertEqual(size(), "Size on disk: 0 MB")
+        (self.folder / "checkpoints" / "large").write_bytes(bytes(2_000_000))
+        self.window.save()  # without anything to write
+        self.assertEqual(size(), "Size on disk: 2 MB")
+        self.question.return_value = app.QMessageBox.StandardButton.Yes
+        self.window.close_project()
+        self.assertEqual(size(), "Size on disk: 0 MB")
+        self.window.open_folder(self.folder)
+        self.assertEqual(size(), "Size on disk: 2 MB")
+
+    def test_rename_scans(self):
+        from gitterknecht import app
+        window = self.window
+        ask = self.patch(app.QInputDialog, "getText")
+
+        def rename(path, name):
+            ask.return_value = name, True
+            window._rename_scan(path)
+
+        window.save()
+        self.trim(10)
+        window.save()
+        layers, scans = window.layers, self.folder / "scans"
+        saved = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.trim(10)  # not saved, and must not be by renaming
+        unsaved = window.layers
+        rename(scans / "Group_1", " Gehäuse ")
+        rename(scans / "Gehäuse" / "Project_1", "oben")
+        rename(scans / "Gehäuse" / "oben", "Oben")  # the same folder on Windows
+        self.warning.assert_not_called()
+        scan = scans / "Gehäuse" / "Oben"
+        self.assertEqual([p.name for p in scans.iterdir()], ["Gehäuse"])
+        self.assertEqual([p.name for p in scan.parent.iterdir()], ["Oben"])
+        top = window.scan_tree.topLevelItem(0)
+        self.assertEqual((top.text(0), top.child(0).text(0)), ("Gehäuse", "Oben"))
+        saved["layers"][0]["source"] = "scans/Gehäuse/Oben"
+        self.assertEqual(json.loads(self.manifest.read_text(encoding="utf-8")), saved)
+        self.assertEqual((window.layers, window.clean), (unsaved, layers))
+        window.undo()
+        window.undo()
+        window.save()  # does not copy the scan again
+        self.assertEqual([p.name for p in scans.iterdir()], ["Gehäuse"])
+        other = self.reopened()
+        self.assertEqual(other.layers[0].source, scan)
+        other._keep_lock(None)
+
+        other = scan.with_name("unten")
+        write_project(other, np.random.default_rng(1))
+        for name in "unten", "", "..", "a/b", "a\\b", "C:b", "a*", "a.", "NUL", "a.part":
+            self.warning.reset_mock()
+            rename(scan, name)
+            self.warning.assert_called_once()
+        self.warning.reset_mock()
+        before = self.manifest.read_bytes()
+        with mock.patch.object(app.Path, "replace", side_effect=OSError("disk full")):
+            rename(scan, "neu")
+        self.warning.assert_called_once()
+        self.assertEqual({p.name for p in scan.parent.iterdir()}, {"Oben", "unten"})
+        self.assertEqual(self.manifest.read_bytes(), before)
+        ask.return_value = "neu", False
+        window._rename_scan(scan)
+        self.assertTrue(scan.exists())
+
+    def test_rename_scan_before_saving(self):
+        from gitterknecht import app
+        window = self.window
+        window.folder = self.folder
+        window._copy_scan(self.scan, lambda copy: window.load([copy], 1, []))
+        window._show_scans()
+        scans = self.folder / "scans"
+        self.patch(app.QInputDialog, "getText", return_value=("Teil", True))
+        window._rename_scan(scans / "Group_1")
+        self.warning.assert_not_called()
+        self.assertFalse(self.manifest.exists())
+        window.save()
+        self.warning.assert_not_called()
+        self.assertEqual([x.source for x in self.reopened().layers],  # the first is from outside, copied only now
+                         [scans / "Group_1" / "Project_1", scans / "Teil" / "Project_1"])
+
+    def scan_menu(self, *items):
+        """The context menu of raw scans as {text: function}, after highlighting these items."""
+        from gitterknecht import app
+        tree = self.window.scan_tree
+        tree.clearSelection()
+        for item in items:
+            item.setSelected(bool(item.flags() & app.Qt.ItemFlag.ItemIsSelectable))  # as a click does
+        with mock.patch.object(app, "QMenu") as menu, mock.patch.object(tree, "itemAt", return_value=items[0] if items else None):
+            self.window._scan_menu(app.QPoint())
+        return dict(call.args for call in menu.return_value.addAction.call_args_list)
+
+    def test_import_listed_scan_again(self):
+        from gitterknecht import app
+        window = self.window
+        window.save()
+        window.run_thread = lambda text, done, function: window._finish(done, function(), None)
+        self.patch(app.QInputDialog, "exec", return_value=1)
+        self.patch(app.QInputDialog, "doubleValue", return_value=3.0)
+        group = window.scan_tree.topLevelItem(0)
+        for items in [group.child(0)], [group, group.child(0)]:  # the second time, still only one scan
+            self.scan_menu(*items)["Import selected…"]()
+        window.save()
+        self.warning.assert_not_called()
+        name, scan = "Group_1 / Project_1", self.folder / "scans" / "Group_1" / "Project_1"
+        layers = self.reopened().layers
+        self.assertEqual([(x.name, x.voxel, x.source) for x in layers],
+                         [(name, 1, scan), (f"{name} 2", 3, scan), (f"{name} 3", 3, scan)])
+        self.assertLess(len(layers[1].points), len(layers[0].points))
+        self.assertEqual([p.name for p in scan.parent.iterdir()], ["Project_1"])  # not copied again
+
+    def test_scan_menu(self):
+        from gitterknecht import app
+        window = self.window
+        window.save()
+        write_project(self.folder / "scans" / "Project_9", np.random.default_rng(1))  # without a group
+        window._show_scans()
+        tops = {window.scan_tree.topLevelItem(i).text(0): window.scan_tree.topLevelItem(i) for i in range(2)}
+
+        def offered(*items):
+            return list(self.scan_menu(*items))
+
+        self.assertEqual(offered(), [])
+        self.assertEqual(offered(tops["scans"]), [])  # not the folder that holds all scans
+        for item in tops["scans"].child(0), tops["Group_1"], tops["Group_1"].child(0):
+            self.assertEqual(offered(item), ["Import selected…", "Rename…", "Delete selected (Del)"])
+        self.assertEqual(offered(tops["scans"].child(0), tops["Group_1"]), ["Import selected…", "Delete selected (Del)"])
+        window.busy = True
+        self.assertEqual(offered(tops["Group_1"]), [])
+        window.busy = False
+        shutil.rmtree(self.folder / "scans" / "Group_1")  # in another program
+        self.assertEqual(offered(tops["Group_1"]), [])
+        self.assertEqual(window.scan_tree.topLevelItemCount(), 1)
+
+    def test_import_several_listed_scans(self):
+        from gitterknecht import app
+        window, scans = self.window, self.folder / "scans"
+        window.save()
+        for name in "Group_1/Project_2", "Group_2/Project_1", "Group_2/Project_2":
+            write_project(scans / name, np.random.default_rng(1))
+        window._show_scans()
+        window.run_thread = lambda text, done, function: window._finish(done, function(), None)
+        ask = self.patch(app.QInputDialog, "exec", return_value=1)
+        one, two = (window.scan_tree.topLevelItem(i) for i in range(2))
+        self.scan_menu(two, one.child(1))["Import selected…"]()
+        ask.assert_called_once()
+        self.assertEqual([x.source for x in window.layers[1:]],
+                         [scans / "Group_1" / "Project_2", scans / "Group_2" / "Project_1", scans / "Group_2" / "Project_2"])
+
+    def test_delete_scans(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from gitterknecht import app
+        window, scans = self.window, self.folder / "scans"
+        window.save()
+        for name in "Group_1/Project_2", "Group_2/Project_1", "Group_2/Project_2":
+            write_project(scans / name, np.random.default_rng(1))
+            (scans / name / "photo").write_bytes(bytes(5_000_000 if name == "Group_2/Project_2" else 1_000_000))
+        window._show_scans()
+        self.assertEqual(window.scan_total.text(), "Size on disk: 7 MB")
+        layers = window.layers
+        self.trim(10)
+
+        def left():
+            return [p.relative_to(scans).as_posix() for p in scans.glob("*/*")]
+
+        one, two = (window.scan_tree.topLevelItem(i) for i in range(2))
+        everything = left()
+        self.question.return_value = app.QMessageBox.StandardButton.No
+        self.scan_menu(one.child(0), two)["Delete selected (Del)"]()
+        self.assertEqual(left(), everything)
+        self.question.return_value = app.QMessageBox.StandardButton.Yes
+        window.busy = True
+        window._delete_scans()
+        window.busy = False
+        self.assertEqual(left(), everything)
+        with mock.patch.object(app.Path, "rename", side_effect=PermissionError("in use")):
+            window._delete_scans()
+        self.warning.assert_called_once()
+        self.assertEqual(left(), everything)
+        self.warning.reset_mock()
+
+        QTest.keyClick(window.scan_tree, Qt.Key.Key_Delete)
+        self.assertIn("3 raw scan(s) (6 MB)", self.question.call_args.args[2])
+        self.assertEqual(left(), ["Group_1/Project_2"])
+        self.assertEqual([p.name for p in scans.iterdir()], ["Group_1"])  # the empty group is gone
+        self.assertEqual(window.scan_total.text(), "Size on disk: 1 MB")
+        window.undo()
+        self.assertEqual(window.layers, layers)
+        window.save()  # does not copy the deleted scan again
+        self.assertEqual(left(), ["Group_1/Project_2"])
+        self.assert_same(self.reopened())
+        window.load([self.scan], 1, [])
+        window.save()  # but does if it was opened again
+        self.assertEqual(sorted(left()), ["Group_1/Project_1", "Group_1/Project_2"])
+        self.warning.assert_not_called()
 
     def test_import_starts_next_to_last_import(self):
         from gitterknecht import app

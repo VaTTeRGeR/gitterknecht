@@ -221,16 +221,16 @@ def menu(name, item):
 
 
 def tool(name):
-    """The button of the toolbar with this text."""
-    if name.startswith("Transform"):
-        win.move_box.setCurrentText(name)
-        qt.processEvents()
-        return win.move_box
-    for action in win.tools.actions():
-        if action.iconText() == name:
-            win._set_mode(action)
-    qt.processEvents()  # the button changes its width
-    return win.bar.rows[0].widgetForAction(next(x for x in win.bar.actions() if x.iconText() == name))
+    """A screenshot of the toolbar's button with this name, not checked and not gray."""
+    action = next(x for x in win.bar.actions() if x.iconText() == name)
+    checked = action.isChecked()
+    action.setChecked(False)
+    button = win.bar.buttons[action]
+    button.setEnabled(True)
+    image = button.grab().toImage()
+    button.setEnabled(action.isEnabled())
+    action.setChecked(checked)
+    return image
 
 
 # --- drawing ---
@@ -395,17 +395,15 @@ class Picture:
         return self.paste(image, x, y + 30, radius=0)
 
     def toolbar(self, name, width=WIDTH):
-        """The part of the toolbar around this button, at the top of the picture."""
-        button, row = tool(name), win.bar.rows[0]
-        area = QRect(button.mapTo(row, QPoint()), button.size())
-        left = min(max(area.center().x() - width // 2, 0), row.sizeHint().width() - width)
-        image = row.grab(QRect(left, 0, width, row.height())).toImage()
-        self.paste(image, 0, 0)
+        """This button of the toolbar and its name, at the top of the picture."""
+        self.box(QRectF(0, 0, width, BAR - GAP), "#f0f0f0")
+        area = self.paste(tool(name), 6, 4)
         accent, self.accent = self.accent, RED
-        self.frame(area.translated(-left, 0).adjusted(-1, 1, 1, -1))
-        self.cursor(min(area.right() - left - 5, width - 14), area.center().y() + 5)
+        self.frame(area)
+        self.cursor(area.right() - 9, area.center().y() + 5)
         self.accent = accent
-        return row.height() + GAP
+        self.text(area.right() + 16, area.center().y(), name, 15, bold=True)
+        return BAR
 
     def save(self, name):
         self.p.end()
@@ -430,12 +428,13 @@ def pair(name, button, texts, images, highlight=None):
 
 HALF, THIRD = (WIDTH - GAP) // 2, (WIDTH - 2 * GAP) // 3
 win.resize(1900, 900)
-win.move_box.setMinimumWidth(win.move_box.sizeHint().width() + 12)  # cut off otherwise with the scale factor
 show(win)
-DOCK = win.list.parentWidget()
+win.bar.hide()  # most pictures show only a small 3D view
+win.list.setFocus()  # else the highlighted row is gray
+DOCK = win.list.parentWidget().parentWidget()
 win.resizeDocks([DOCK], [305], Qt.Orientation.Horizontal)
 qt.processEvents()
-BAR = win.bar.rows[0].height() + GAP
+BAR = 48 + GAP  # height of `Picture.toolbar`
 
 
 def panels(name, button, texts, images, highlight=None):
@@ -639,18 +638,33 @@ def window():
     qt.processEvents()
     scene(ALL, len(ALL) - 1, axes=True, markers=False, visible=[len(ALL) - 1])
     camera(CORNER, 165)
+    win.folder = Path(tempfile.mkdtemp())
+    win.save()  # lists the raw scans
     win.message.setText("Smoothed Mesh.")
+    win.bar.show()
     image = grab(win)
+    win.bar.hide()
     pic = Picture(1120, 750)
     pic.accent = RED
     area = pic.window(image, "Gitterknecht", 10, 8)
     corner = area.topLeft() + view.mapTo(win, QPoint()).toPointF()
-    for i, (x, y) in enumerate(((400, area.y() + 11), (area.right() - 30, corner.y() - 13), (corner.x() - 28, area.y() + 34),
-                                (corner.x() + 28, corner.y() + 28), (200, area.bottom() - 11)), 1):
-        pic.number(x, y, i, 13 if i == 4 else 10)
+    for i, (x, y) in enumerate(((400, area.y() + 11), (corner.x() + 12 + win.bar.width() + 16, corner.y() + win.bar.y() + 12), (corner.x() - 28, area.y() + 34),
+                                (corner.x() - 28, area.y() + DOCK.y() + 11), (area.right() - 28, corner.y() + 28), (200, area.bottom() - 11)), 1):
+        pic.number(x, y, i, 13 if i == 5 else 10)
     pic.save("window")
     win.resize(1900, 900)
     qt.processEvents()
+
+
+@picture
+def toolbar():
+    names = [x.iconText() for x in win.bar.actions()]
+    pic = Picture(WIDTH, 16 + 6 * 46, light=True)
+    for i, column in enumerate((names[:6], names[6:11], names[11:])):
+        for j, name in enumerate(column):
+            area = pic.paste(tool(name), 16 + i * 262, 11 + j * 46)
+            pic.text(area.right() + 10, area.center().y(), name, 14)
+    pic.save("toolbar")
 
 
 @picture
@@ -667,7 +681,7 @@ def mouse():
     scene([ALIGNED[0], drag(ALIGNED[1], (60, 90), (100, 55))], 1)
     images.append(ghost(start, shot(w, 170)))
     texts = (("left", "Rotate", "left button", "while selecting: right button"), ("middle", "Pan", "middle button", ""),
-             ("middle", "Zoom", "wheel", ""), ("right", "Move layer or scene", "right button", "not while selecting"))
+             ("middle", "Zoom", "wheel", ""), ("right", "Move selected or scene", "right button", "not while selecting"))
     for i, (image, (button, title, how, note)) in enumerate(zip(images, texts)):
         x = i * (w + GAP)
         pic.box(QRectF(x, 0, w, 300), "#2b2f36")
@@ -708,7 +722,7 @@ def layers():
     image = DOCK.grab(QRect(0, 0, DOCK.width(), 270)).toImage()
     pic = Picture(WIDTH, 302, light=True)
     area = pic.paste(image, 225, 16, radius=0)
-    top = area.y() + win.list.y() + 1
+    top = area.y() + win.list.mapTo(DOCK, QPoint()).y() + 1
 
     def row(i):
         return top + win.list.visualItemRect(win.list.item(i)).center().y()
@@ -716,7 +730,7 @@ def layers():
     box = QPointF(area.x() + 46, row(6))
     pic.ring(box, 9)
     for y, end, left, title, *lines in (
-            (110, (area.x() + 8, 110), True, "Arrow", "from a layer to the one", "that was made from it"),
+            (110, (area.x() + 8, 110), True, "Arrow", "from a checkpoint to the one", "that was made from it"),
             (row(6) - 22, box - QPointF(14, 0), True, "Ticked checkbox", "visible: shown in", "the 3D view"),
             (row(5) - 20, (area.right() + 5, row(5)), False, "Blue row", "highlighted: click the name,", "Ctrl + click for more")):
         x = 24 if left else area.right() + 62
@@ -939,7 +953,7 @@ def merge():
     scene(ALIGNED)
     before = shot(*args)
     scene([MERGED])
-    pair("merge", "Merge visible", ("Two layers", "One layer"), (before, shot(*args)))
+    pair("merge", "Merge visible", ("Two clouds", "One cloud"), (before, shot(*args)))
 
 
 @picture
@@ -1058,7 +1072,7 @@ def export():
     save = file_dialog(QWidget(), 330, 110, "Save", form)
     pic = Picture(WIDTH, 340, light=True)
     area = pic.paste(image, 16, 16, radius=0)
-    x, y = area.x() + 130, area.y() + win.list.y() + row.y() + 4
+    x, y = area.x() + 130, area.y() + win.list.mapTo(DOCK, QPoint()).y() + row.y() + 4
     menu_area = pic.paste(popup, x, y, radius=0)
     pic.frame(QRectF(x + 2, menu_area.center().y() + 1, menu_area.width() - 4, menu_area.height() / 2 - 3))
     pic.cursor(menu_area.right() - 20, menu_area.center().y() + 11)

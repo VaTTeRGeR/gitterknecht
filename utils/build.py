@@ -59,7 +59,9 @@ def main():
         (temp / "entry.py").write_text(ENTRY)
         # One folder instead of one file, so that users can replace the LGPL libraries.
         subprocess.run([python, "-m", "PyInstaller", "--log-level", "WARN", "--windowed", "--name", "Gitterknecht",
+                        "--icon", ROOT / "gitterknecht/assets/app-icons/gitterknecht.ico",
                         "--paths", ROOT, "--add-data", f"{ROOT / 'gitterknecht/licenses.txt'};gitterknecht",
+                        "--add-data", f"{ROOT / 'gitterknecht/assets'};gitterknecht/assets",
                         "--collect-binaries", "libusb_package", "--exclude-module", "tkinter",
                         "--distpath", temp / "dist", "--workpath", temp / "work", "--specpath", temp, temp / "entry.py"],
                        check=True, cwd=temp,
